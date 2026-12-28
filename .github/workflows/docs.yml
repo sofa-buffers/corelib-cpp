@@ -1,4 +1,4 @@
-name: Doxygen
+name: Docs
 
 # Docs build on main only, as in every other corelib repo: a pull request that
 # breaks the Doxygen build is caught by the main run right after the merge, and
@@ -20,6 +20,7 @@ concurrency:
 
 jobs:
   build:
+    name: Build
     runs-on: ubuntu-latest
     # A hung step must fail fast and name itself: only 20 Actions jobs can run
     # at once across this family, and a job left on the 360-minute default
@@ -62,6 +63,7 @@ jobs:
   # Publish only on pushes to main; the guard is kept so the job stays correct
   # if the workflow ever gains another trigger.
   deploy:
+    name: Deploy
     needs: build
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest

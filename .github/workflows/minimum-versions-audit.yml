@@ -1,0 +1,21 @@
+name: Minimum versions audit
+
+# Fails when the oldest version of something a user has to install has a known
+# advisory. Advisories appear without a commit, hence the schedule. The audit is
+# shared by all corelibs: sofa-buffers/.github, scripts/audit_minimum_versions.py.
+on:
+  schedule:
+    - cron: "0 4 * * 1" # Mondays, 04:00 UTC
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'conanfile.py'
+      - '.github/audit-ignore'
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Audit
+    uses: sofa-buffers/.github/.github/workflows/minimum-versions-audit.yml@main

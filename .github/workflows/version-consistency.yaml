@@ -17,6 +17,7 @@ concurrency:
 
 jobs:
   check:
+    name: Check versions
     runs-on: ubuntu-latest
     # A hung step must fail fast and name itself: only 20 Actions jobs can run
     # at once across this family, and a job left on the 360-minute default

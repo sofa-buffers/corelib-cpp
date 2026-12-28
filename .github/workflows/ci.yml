@@ -23,7 +23,7 @@ jobs:
   # separately. It compiles and does not test: a gate that runs the suite is a
   # second pipeline, not a gate.
   gate:
-    name: build (gate)
+    name: Build
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -49,156 +49,10 @@ jobs:
             -DCMAKE_CXX_COMPILER=g++
           cmake --build build/gate --parallel "$(nproc)"
 
-  # The library as a user builds it: embedded in their project or installed.
-  # CMake 3.12.4 is the floor the README promises; "latest" is whatever is
-  # current, so a new CMake release that breaks consumers shows up here.
-  consumer:
-    name: consumer (CMake ${{ matrix.cmake }})
-    needs: [gate]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        cmake: ['3.12.4', 'latest']
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install CMake ${{ matrix.cmake }}
-        run: |
-          if [ "${{ matrix.cmake }}" = latest ]; then
-            python3 -m venv "$RUNNER_TEMP/cmake"
-            "$RUNNER_TEMP/cmake/bin/pip" install --quiet cmake
-          else
-            mkdir -p "$RUNNER_TEMP/cmake"
-            curl -fsSL "https://github.com/Kitware/CMake/releases/download/v${{ matrix.cmake }}/cmake-${{ matrix.cmake }}-Linux-x86_64.tar.gz" \
-              | tar -xz --strip-components=1 -C "$RUNNER_TEMP/cmake"
-          fi
-
-      - name: Build as a consumer
-        run: test/consumer/run.sh "$RUNNER_TEMP/cmake/bin/cmake"
-
-  # The Conan package the README offers, on the oldest Conan the recipe allows and
-  # the newest.
-  conan:
-    name: Conan (${{ matrix.conan }})
-    needs: [gate]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        conan: ['2.0.0', newest]
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-python@v7
-        with:
-          python-version: ${{ matrix.conan == 'newest' && '3.x' || '3.11' }}
-
-      - name: Install Conan and CMake
-        run: pip install cmake "conan${{ matrix.conan != 'newest' && format('=={0}', matrix.conan) || '' }}"
-
-      - name: Use a compiler Conan 2.0.0 knows
-        if: matrix.conan != 'newest'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends g++-12
-          echo "CC=gcc-12" >> "$GITHUB_ENV"
-          echo "CXX=g++-12" >> "$GITHUB_ENV"
-
-      - name: Build as a consumer of the package
-        run: test/consumer/conan.sh
-
-  # The distribution compilers above lag behind; Arch ships the current GCC,
-  # Clang and CMake releases.
-  newest-compilers:
-    name: newest compilers (${{ matrix.cc }})
-    needs: [gate]
-    runs-on: ubuntu-latest
-    container: archlinux:latest
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { cc: gcc, cxx: g++ }
-          - { cc: clang, cxx: clang++ }
-    steps:
-      - name: Install the toolchain
-        run: pacman -Syu --noconfirm --needed gcc clang cmake make git python diffutils
-
-      - uses: actions/checkout@v7
-
-      - name: Build and test
-        run: |
-          ${{ matrix.cxx }} --version
-          cmake -S . -B build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER=${{ matrix.cc }} \
-            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
-          cmake --build build --parallel "$(nproc)"
-          ctest --test-dir build --output-on-failure
-
-      - name: Build as a consumer
-        run: CC=${{ matrix.cc }} CXX=${{ matrix.cxx }} test/consumer/run.sh
-
-  msvc:
-    name: MSVC (${{ matrix.build_type }})
-    needs: [gate]
-    runs-on: windows-latest
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        build_type: [ Debug, Release ]
-    steps:
-      # The tests compare checked-in bytes.
-      - run: git config --global core.autocrlf false
-
-      - uses: actions/checkout@v7
-
-      - name: Build and test
-        run: |
-          cmake -S . -B build
-          cmake --build build --config ${{ matrix.build_type }} --parallel
-          ctest --test-dir build -C ${{ matrix.build_type }} --output-on-failure
-
-  # The oldest GCC and Clang the README promises: Ubuntu 22.04 ships exactly
-  # those two.
-  oldest-compilers:
-    name: oldest compilers (${{ matrix.cxx }})
-    needs: [gate]
-    runs-on: ubuntu-latest
-    container: ubuntu:22.04
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { cc: gcc-11, cxx: g++-11 }
-          - { cc: clang-14, cxx: clang++-14 }
-    steps:
-      - name: Install the toolchain
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends ca-certificates git cmake make g++-11 clang-14 python3
-
-      - uses: actions/checkout@v7
-
-      - name: Build and test
-        run: |
-          cmake -S . -B build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER=${{ matrix.cc }} \
-            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
-          cmake --build build --parallel "$(nproc)"
-          ctest --test-dir build --output-on-failure
-
   # ---- moved from build-gcc-x86_64.yaml
   gcc-x86_64:
     needs: [gate]
-    name: x86_64 (GCC, ${{ matrix.build_type }})
+    name: Test (GCC, ${{ matrix.build_type }})
     runs-on: ubuntu-latest
     # A hung step must fail fast and name itself: only 20 Actions jobs can run
     # at once across this family, and a job left on the 360-minute default
@@ -262,7 +116,7 @@ jobs:
   # ---- moved from build-clang-x86_64.yaml
   clang-x86_64:
     needs: [gate]
-    name: x86_64 (Clang, ${{ matrix.build_type }})
+    name: Test (Clang, ${{ matrix.build_type }})
     runs-on: ubuntu-latest
     # A hung step must fail fast and name itself: only 20 Actions jobs can run
     # at once across this family, and a job left on the 360-minute default
@@ -325,7 +179,7 @@ jobs:
   # problem. This leg is the only place the flags are exercised.
   lto-x86_64:
     needs: [gate]
-    name: x86_64 LTO (${{ matrix.cc }}, Release)
+    name: Test (${{ matrix.cc }}, LTO)
     runs-on: ubuntu-latest
     # A hung step must fail fast and name itself: only 20 Actions jobs can run
     # at once across this family, and a job left on the 360-minute default
@@ -382,10 +236,95 @@ jobs:
         working-directory: build-lto
         run: ctest --output-on-failure --verbose
 
+  msvc:
+    name: Test (MSVC, ${{ matrix.build_type }})
+    needs: [gate]
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        build_type: [ Debug, Release ]
+    steps:
+      # The tests compare checked-in bytes.
+      - run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v7
+
+      - name: Build and test
+        run: |
+          cmake -S . -B build
+          cmake --build build --config ${{ matrix.build_type }} --parallel
+          ctest --test-dir build -C ${{ matrix.build_type }} --output-on-failure
+
+  # The oldest GCC and Clang the README promises: Ubuntu 22.04 ships exactly
+  # those two.
+  oldest-compilers:
+    name: Test (${{ matrix.cxx }})
+    needs: [gate]
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { cc: gcc-11, cxx: g++-11 }
+          - { cc: clang-14, cxx: clang++-14 }
+    steps:
+      - name: Install the toolchain
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git cmake make g++-11 clang-14 python3
+
+      - uses: actions/checkout@v7
+
+      - name: Build and test
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=${{ matrix.cc }} \
+            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          cmake --build build --parallel "$(nproc)"
+          ctest --test-dir build --output-on-failure
+
+  # The distribution compilers above lag behind; Arch ships the current GCC,
+  # Clang and CMake releases.
+  newest-compilers:
+    name: Test (newest ${{ matrix.cc }})
+    needs: [gate]
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { cc: gcc, cxx: g++ }
+          - { cc: clang, cxx: clang++ }
+    steps:
+      - name: Install the toolchain
+        run: pacman -Syu --noconfirm --needed gcc clang cmake make git python diffutils
+
+      - uses: actions/checkout@v7
+
+      - name: Build and test
+        run: |
+          ${{ matrix.cxx }} --version
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=${{ matrix.cc }} \
+            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          cmake --build build --parallel "$(nproc)"
+          ctest --test-dir build --output-on-failure
+
+      - name: Build as a consumer
+        run: CC=${{ matrix.cc }} CXX=${{ matrix.cxx }} test/consumer/run.sh
+
   # ---- moved from build-gcc-ppc64-bigendian.yaml
   ppc64-be:
     needs: [gate]
-    name: ppc64 (big endian)
+    name: Big endian (ppc64)
     runs-on: ubuntu-latest
     # A hung step must fail fast and name itself: only 20 Actions jobs can run
     # at once across this family, and a job left on the 360-minute default
@@ -432,9 +371,71 @@ jobs:
         working-directory: build
         run: ctest --output-on-failure --verbose
 
+  # The library as a user builds it: embedded in their project or installed.
+  # CMake 3.12.4 is the floor the README promises; "latest" is whatever is
+  # current, so a new CMake release that breaks consumers shows up here.
+  consumer:
+    name: Use as library (CMake ${{ matrix.cmake }})
+    needs: [gate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        cmake: ['3.12.4', 'latest']
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install CMake ${{ matrix.cmake }}
+        run: |
+          if [ "${{ matrix.cmake }}" = latest ]; then
+            python3 -m venv "$RUNNER_TEMP/cmake"
+            "$RUNNER_TEMP/cmake/bin/pip" install --quiet cmake
+          else
+            mkdir -p "$RUNNER_TEMP/cmake"
+            curl -fsSL "https://github.com/Kitware/CMake/releases/download/v${{ matrix.cmake }}/cmake-${{ matrix.cmake }}-Linux-x86_64.tar.gz" \
+              | tar -xz --strip-components=1 -C "$RUNNER_TEMP/cmake"
+          fi
+
+      - name: Build as a consumer
+        run: test/consumer/run.sh "$RUNNER_TEMP/cmake/bin/cmake"
+
+  # The Conan package the README offers, on the oldest Conan the recipe allows and
+  # the newest.
+  conan:
+    name: Use as library (Conan ${{ matrix.conan }})
+    needs: [gate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        conan: ['2.0.0', newest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.conan == 'newest' && '3.x' || '3.11' }}
+
+      - name: Install Conan and CMake
+        run: pip install cmake "conan${{ matrix.conan != 'newest' && format('=={0}', matrix.conan) || '' }}"
+
+      - name: Use a compiler Conan 2.0.0 knows
+        if: matrix.conan != 'newest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++-12
+          echo "CC=gcc-12" >> "$GITHUB_ENV"
+          echo "CXX=g++-12" >> "$GITHUB_ENV"
+
+      - name: Build as a consumer of the package
+        run: test/consumer/conan.sh
+
   # ---- moved from coverage.yaml
   coverage:
     # Scoped to this job alone: it is the only one that writes, and it
+    name: Coverage
     # writes exactly one file to the badges branch. The permission used to
     # sit at workflow level in coverage.yaml and was lost when the job moved.
     permissions:
