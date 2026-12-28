@@ -44,6 +44,35 @@ jobs:
             -DCMAKE_CXX_COMPILER=g++
           cmake --build build/gate --parallel "$(nproc)"
 
+  # The library as a user builds it: embedded in their project or installed.
+  # CMake 3.12.4 is the floor the README promises; "latest" is whatever is
+  # current, so a new CMake release that breaks consumers shows up here.
+  consumer:
+    name: consumer (CMake ${{ matrix.cmake }})
+    needs: [gate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        cmake: ['3.12.4', 'latest']
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install CMake ${{ matrix.cmake }}
+        run: |
+          if [ "${{ matrix.cmake }}" = latest ]; then
+            python3 -m venv "$RUNNER_TEMP/cmake"
+            "$RUNNER_TEMP/cmake/bin/pip" install --quiet cmake
+          else
+            mkdir -p "$RUNNER_TEMP/cmake"
+            curl -fsSL "https://github.com/Kitware/CMake/releases/download/v${{ matrix.cmake }}/cmake-${{ matrix.cmake }}-Linux-x86_64.tar.gz" \
+              | tar -xz --strip-components=1 -C "$RUNNER_TEMP/cmake"
+          fi
+
+      - name: Build as a consumer
+        run: test/consumer/run.sh "$RUNNER_TEMP/cmake/bin/cmake"
+
   # ---- moved from build-gcc-x86_64.yaml
   gcc-x86_64:
     needs: [gate]
