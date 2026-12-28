@@ -8794,6 +8794,14 @@ static_assert(sizeof(sofab::RowSeq<std::vector<std::vector<std::string>>, StrRow
                   == sizeof(sofab::IStreamMessage) + sizeof(void *) + 2 * sizeof(long),
               "a stateless reader costs the collector nothing");
 
+/* Ambiguous on Clang 14 and 15 without an overload for it; any capacity. */
+static_assert(requires(sofab::FixedString<8> a, sofab::FixedString<8> b, sofab::FixedString<16> c) {
+    { a == b } -> std::same_as<bool>;
+    { a != b } -> std::same_as<bool>;
+    { a == c } -> std::same_as<bool>;
+    { a != c } -> std::same_as<bool>;
+}, "two FixedStrings compare");
+
 static void rowSeqCollector()
 {
     auto feed = [](const char *hex) {
