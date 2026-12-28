@@ -28,7 +28,8 @@ code with it and is tuned for raw throughput — see
 
 ### Requirements
 
-- A **C++20** compiler — GCC 11+, Clang 14+, or MSVC 19.30+.
+- A **C++20** compiler — GCC 11+, Clang 14+, or a current MSVC (Visual Studio
+  2026; CI has no older one to test with).
 - CMake **3.12+** for the tests, benchmarks and docs. The library is
   header-only and needs no build step.
 
@@ -51,6 +52,7 @@ green.
 | x86_64 (little endian) | Clang, Debug and Release | build + test suite |
 | x86_64 (little endian) | GCC and Clang, Release + LTO | build + test suite |
 | x86_64 (little endian) | GCC 11 and Clang 14; newest GCC and Clang | build + test suite |
+| x86_64 (little endian) | MSVC, Debug and Release | build + test suite |
 | ppc64 (big endian) | GCC, cross + static | build + test suite under QEMU |
 
 The LTO leg builds everything with `-O3 -flto -fstrict-aliasing` and runs the

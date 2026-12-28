@@ -72,6 +72,9 @@ static constexpr long kAnyCount = static_cast<long>(sofab::ARRAY_MAX);
 #  endif
 #endif
 
+/* The callbacks below reach their stream through a pointer: MSVC rejects a lambda
+ * that names the variable its own initializer is declaring. */
+
 static int g_failures = 0;
 static int g_checks = 0;
 
@@ -85,8 +88,8 @@ static int g_checks = 0;
  * The byte total beside the count is what messageSeqStorageProfiles() needs: a
  * decoder talked into sizing a row from an announced count allocates ONCE, so
  * the count alone cannot tell a 3-element row from a 2^31-element one. */
-static unsigned long g_allocCount = 0;
-static unsigned long g_allocBytes = 0;
+static size_t g_allocCount = 0;
+static size_t g_allocBytes = 0;
 
 void *operator new(size_t n)
 {
@@ -2783,9 +2786,11 @@ static void bufferLimits()
         appendVarint(hdr, (static_cast<uint64_t>(1u << 20) << 3) | 2u);
         std::string got;
         bool consumed = false;
+        sofab::IStreamInline *self = nullptr;
         sofab::IStreamInline in(
-            [&](sofab::id, size_t, size_t) { sofab::read(in, got); consumed = in.consumed(); },
+            [&](sofab::id, size_t, size_t) { sofab::read(*self, got); consumed = self->consumed(); },
             sofab::Limits{cap});
+        self = &in;
         auto r = in.feed(hdr.data(), hdr.size());
         CHECK(r.code() == sofab::Error::LimitExceeded, "limit: IStreamInline honours the cap");
         CHECK(!consumed && got.empty(),
@@ -2855,7 +2860,7 @@ static void skippedChildInLiveSequenceIsNotCapped()
             static char buf[192];
             std::snprintf(buf, sizeof buf, "%s (%s)", what, chunked ? "1-byte chunks" : "one feed");
             sofab::IStreamObject<Parent> in(sofab::Limits{cap});
-            const unsigned long before = g_allocCount;
+            const size_t before = g_allocCount;
             sofab::Error last = sofab::Error::None;
             if (!chunked) last = in.feed(w.data(), w.size()).code();
             else
@@ -2864,7 +2869,7 @@ static void skippedChildInLiveSequenceIsNotCapped()
                     last = in.feed(w.data() + i, 1).code();
                     if (last != sofab::Error::Incomplete && last != sofab::Error::None) break;
                 }
-            const unsigned long allocs = g_allocCount - before;
+            const size_t allocs = g_allocCount - before;
             CHECK(last == sofab::Error::None, buf);
             CHECK((*in).top == 42u && (*in).child.x == 42u && (*in).child.y == -42 &&
                       (*in).tail == -42,
@@ -3046,7 +3051,7 @@ static void schemaBoundOutranksCap()
         std::vector<uint8_t> huge = {0x23}; /* id4, array-unsigned */
         appendVarint(huge, 1000000);
         sofab::IStreamObject<BoundedMsg> in(sofab::Limits{cap});
-        const unsigned long before = g_allocCount;
+        const size_t before = g_allocCount;
         auto r = in.feed(huge.data(), huge.size());
         CHECK(r.code() == sofab::Error::LimitExceeded,
               "bound-vs-cap: an unbounded over-cap array is LimitExceeded");
@@ -3085,7 +3090,7 @@ static void schemaBoundOutranksCap()
         img.insert(img.end(), tail.begin(), tail.end());
 
         sofab::IStreamObject<BoundedMsg> in(sofab::Limits{cap});
-        const unsigned long before = g_allocCount;
+        const size_t before = g_allocCount;
         auto r = in.feed(img.data(), img.size());
         CHECK(r.code() == sofab::Error::None,
               "skip-vs-cap: an over-cap field at an UNDECLARED id stays COMPLETE");
@@ -3104,7 +3109,7 @@ static void schemaBoundOutranksCap()
         img.insert(img.end(), tail.begin(), tail.end());
 
         sofab::IStreamObject<BoundedMsg> in(sofab::Limits{cap});
-        const unsigned long before = g_allocCount;
+        const size_t before = g_allocCount;
         sofab::Error last = sofab::Error::None;
         for (size_t i = 0; i < img.size(); ++i)
         {
@@ -3129,7 +3134,7 @@ static void schemaBoundOutranksCap()
         img.insert(img.end(), tail.begin(), tail.end());
 
         sofab::IStreamObject<BoundedMsg> in(sofab::Limits{cap});
-        const unsigned long before = g_allocCount;
+        const size_t before = g_allocCount;
         auto r = in.feed(img.data(), img.size());
         CHECK(r.code() == sofab::Error::None,
               "skip-vs-cap: an over-cap §7.3-mismatched field stays COMPLETE");
@@ -3159,7 +3164,7 @@ static void schemaBoundOutranksCap()
         img.insert(img.end(), tail.begin(), tail.end());
 
         sofab::IStreamObject<BoundedMsg> in(sofab::Limits{cap});
-        const unsigned long before = g_allocCount;
+        const size_t before = g_allocCount;
         auto r = in.feed(img.data(), img.size());
         CHECK(r.code() == sofab::Error::None,
               "skip-vs-cap: a skipped sequence longer than the cap stays COMPLETE");
@@ -3317,7 +3322,7 @@ static void destinationIsNeverGrown()
             field == 1 ? fromHex("0a22736f6661")
                        : (field == 2 ? fromHex("121b010203") : fromHex("1b020708"));
         auto in = std::make_unique<sofab::IStreamObject<GrowMsg>>(kMaxSpan);
-        const unsigned long before = g_allocCount;
+        const size_t before = g_allocCount;
         const auto r = in->feed(one.data(), one.size());
         CHECK(r.code() == sofab::Error::InvalidArgument && r.invalidArgument(),
               say("an empty growable destination is InvalidArgument, not a resize"));
@@ -3347,7 +3352,7 @@ static void destinationIsNeverGrown()
         (**in).text.resize(4);
         (**in).bytes.resize(3);
         (**in).nums.resize(2);
-        const unsigned long before = g_allocCount;
+        const size_t before = g_allocCount;
         CHECK(in->feed(wire.data(), wire.size()).code() == sofab::Error::None,
               "no-grow: a pre-sized destination decodes at the codec surface");
         CHECK(g_allocCount == before,
@@ -3364,7 +3369,7 @@ static void destinationIsNeverGrown()
         (**in).text.assign(64, 'x');
         (**in).bytes.assign(64, 0xee);
         (**in).nums.assign(64, 0xffffffffu);
-        const unsigned long before = g_allocCount;
+        const size_t before = g_allocCount;
         CHECK(in->feed(wire.data(), wire.size()).code() == sofab::Error::None,
               "no-grow: an over-sized destination decodes too");
         CHECK(g_allocCount == before, "no-grow: shrinking to M allocates nothing");
@@ -3460,7 +3465,7 @@ static void receiverCapAtTheRead()
         const auto w = field(1, kStr, 64, 'x');
         auto in = std::make_unique<sofab::IStreamObject<DynCapMsg>>(kMaxSpan);
         (**in).strCap = 16;
-        const unsigned long before = g_allocCount;
+        const size_t before = g_allocCount;
         const auto r = in->feed(w.data(), w.size());
         CHECK(r.limitExceeded() && !r.invalid(),
               "cap-at-read: an over-cap unbounded string is LimitExceeded, not INVALID");
@@ -3474,7 +3479,7 @@ static void receiverCapAtTheRead()
         const auto w = field(2, kBlob, 64, 0xab);
         auto in = std::make_unique<sofab::IStreamObject<DynCapMsg>>(kMaxSpan);
         (**in).blobCap = 16;
-        const unsigned long before = g_allocCount;
+        const size_t before = g_allocCount;
         const auto r = in->feed(w.data(), w.size());
         CHECK(r.limitExceeded() && !r.invalid(),
               "cap-at-read: an over-cap unbounded blob is LimitExceeded");
@@ -3543,7 +3548,7 @@ static void receiverCapAtTheRead()
         auto in = std::make_unique<sofab::IStreamObject<DynCapMsg>>(kMaxSpan);
         (**in).viaHelper = false;
         (**in).strCap = 16;
-        const unsigned long before = g_allocCount;
+        const size_t before = g_allocCount;
         const auto r = in->feed(w.data(), w.size());
         CHECK(r.limitExceeded() && !r.invalid(),
               "cap-at-read: IStreamImpl::readString applies the same cap");
@@ -3575,7 +3580,7 @@ static void receiverCapAtTheRead()
         const auto w = field(1, kStr, 64, 'x');
         auto in = std::make_unique<sofab::IStreamObject<DynCapMsg>>(kMaxSpan);
         /* strCap left at -1: the caller stated nothing */
-        const unsigned long before = g_allocBytes;
+        const size_t before = g_allocBytes;
         const auto r = in->feed(w.data(), w.size());
         CHECK(r.invalidArgument() && !r.limitExceeded() && !r.invalid(),
               "cap-at-read: a schema-unbounded read with no cap is InvalidArgument");
@@ -4533,7 +4538,7 @@ static void wrapperArrayIndexCaps()
         const auto w = strAt(4); /* the cap itself */
         sofab::IStreamObject<CapStringMsg> in{kMaxSpan};
         (*in).dynCap = 4;
-        const unsigned long before = g_allocCount;
+        const size_t before = g_allocCount;
         auto r = in.feed(w.data(), w.size());
         CHECK(r.limitExceeded() && !r.invalid() && !r.invalidArgument(),
               "index cap: id == cap is LimitExceeded, not INVALID (§6.2.1)");
@@ -4548,7 +4553,7 @@ static void wrapperArrayIndexCaps()
         const auto w = strAt(4000000);
         sofab::IStreamObject<CapStringMsg> in{kMaxSpan};
         (*in).dynCap = 4;
-        const unsigned long before = g_allocBytes;
+        const size_t before = g_allocBytes;
         CHECK(in.feed(w.data(), w.size()).limitExceeded(),
               "index cap: a four-million element index is LimitExceeded");
         CHECK(g_allocBytes - before < 4096,
@@ -4569,7 +4574,9 @@ static void wrapperArrayIndexCaps()
         };
         BoundedIdxMsg m;
         m.out = &tags;
-        sofab::IStreamInline is([&](sofab::id i, size_t sz, size_t c) { m.deserialize(is, i, sz, c); }, kMaxSpan);
+        sofab::IStreamInline *self = nullptr;
+        sofab::IStreamInline is([&](sofab::id i, size_t sz, size_t c) { m.deserialize(*self, i, sz, c); }, kMaxSpan);
+        self = &is;
         auto r = is.feed(w.data(), w.size());
         CHECK(r.invalid() && !r.limitExceeded(),
               "index cap: under a declared `count` the breach stays INVALID (§6.2.1)");
@@ -4587,7 +4594,7 @@ static void wrapperArrayIndexCaps()
     {
         const auto w = strAt(4000000);
         sofab::IStreamObject<FixedStringSeqMsg> in{kMaxSpan};
-        const unsigned long before = g_allocCount;
+        const size_t before = g_allocCount;
         CHECK(in.feed(w.data(), w.size()).invalidArgument(),
               "index cap: a huge index into a fixed destination terminates, InvalidArgument");
         CHECK(g_allocCount == before, "index cap: and allocates nothing at all");
@@ -4647,7 +4654,7 @@ static void wrapperArrayIndexCaps()
         const auto w = strAt(4);
         sofab::IStreamObject<CapStringMsg> in{kMaxSpan};
         (*in).dynCap = -1; /* no index cap stated anywhere */
-        const unsigned long before = g_allocCount;
+        const size_t before = g_allocCount;
         auto r = in.feed(w.data(), w.size());
         CHECK(r.invalidArgument() && !r.limitExceeded() && !r.invalid(),
               "index cap: a collector with no index cap is refused, not obeyed");
@@ -4660,7 +4667,7 @@ static void wrapperArrayIndexCaps()
         const auto w = strAt(4000000);
         sofab::IStreamObject<CapStringMsg> in{kMaxSpan};
         (*in).dynCap = -1;
-        const unsigned long before = g_allocBytes;
+        const size_t before = g_allocBytes;
         CHECK(in.feed(w.data(), w.size()).invalidArgument(),
               "index cap: an uncapped four-million index is refused, not grown into");
         CHECK(g_allocBytes - before < 4096,
@@ -4731,7 +4738,7 @@ static void wrapperArrayIndexCaps()
         const auto w = strAt(kSparse);
         sofab::IStreamObject<CapStringMsg> in{kMaxSpan};
         (*in).dynCap = kSparse + 1;
-        const unsigned long before = g_allocCount;
+        const size_t before = g_allocCount;
         CHECK(in.feed(w.data(), w.size()).complete(), "growth geometry: the sparse index decodes COMPLETE");
         CHECK((*in).tags.size() == static_cast<size_t>(kSparse) + 1,
               "growth geometry: the array is highest-present-id + 1 long");
@@ -4775,7 +4782,7 @@ static void messageSeqStorageProfiles()
     {
         /* ...and on the heap-free destination, which is what the re-template
          * adds. Its decode allocates nothing: the elements live in the message. */
-        const unsigned long allocBefore = g_allocCount;
+        const size_t allocBefore = g_allocCount;
         sofab::IStreamObject<FixedRowsMsg> in{kMaxSpan};
         auto r = in.feed(gapWire.data(), gapWire.size());
         CHECK(r.complete(), "MessageSeq<InlineVector<T,N>>: the id-gap wire decodes COMPLETE");
@@ -4840,7 +4847,7 @@ static void messageSeqStorageProfiles()
         /* Counted from HERE, not from the top of the block: constructing the
          * decoder and the wire vector allocates, and folding that in would make
          * the check pass or fail on setup rather than on the rejected element. */
-        const unsigned long allocBefore = g_allocCount;
+        const size_t allocBefore = g_allocCount;
         CHECK(in.feed(w.data(), w.size()).invalid(), "count: 3 rejects an element at id 3");
         CHECK((*in).rows.empty() && g_allocCount == allocBefore,
               "the rejected element is never allocated for");
@@ -4869,7 +4876,7 @@ static void messageSeqStorageProfiles()
         /* adversarial: an announced row count near 2^31 with three payload bytes.
          * The count must not become an allocation -- the row grows only as far as
          * the bytes in hand could ever fill. */
-        const unsigned long bytesBefore = g_allocBytes;
+        const size_t bytesBefore = g_allocBytes;
         sofab::IStreamObject<DynRowsMsg> in{kMaxSpan};
         auto w = fromHex("26" "03" "8080808008" "010203" "07");
         auto r = in.feed(w.data(), w.size());
@@ -5036,7 +5043,7 @@ static void nestedNativeRowBounds()
      * The row's own bound refuses it before the container is grown, so a ~10-byte
      * field never becomes an allocation. */
     {
-        const unsigned long bytesBefore = g_allocBytes;
+        const size_t bytesBefore = g_allocBytes;
         auto [r, m] = feed("26" "03 8080808008 010203" "07");
         CHECK(r.invalid() && !r.complete(),
               "nested rows: an announced row count past the schema count is refused");
@@ -5621,7 +5628,7 @@ static void allocationMeasurement()
     uint8_t buf[256];
     {
         sofab::OStreamView os{buf, sizeof buf};
-        const unsigned long before = g_allocCount;
+        const size_t before = g_allocCount;
         CHECK(f.serialize(os).code() == sofab::Error::None, "measure: the fixed encode succeeds");
         (void)os.flush();
         CHECK(os.ok(), "measure: and flushes");
@@ -5629,7 +5636,7 @@ static void allocationMeasurement()
     }
     {
         auto os = std::make_unique<sofab::OStreamInline<256>>();
-        const unsigned long before = g_allocCount;
+        const size_t before = g_allocCount;
         CHECK(f.serialize(*os).code() == sofab::Error::None, "measure: the inline encode succeeds");
         CHECK(g_allocCount == before, "measure: a complete encode allocates nothing (OStreamInline)");
     }
@@ -5637,7 +5644,7 @@ static void allocationMeasurement()
         /* growable-storage message, heap-free stream: the VALUES live in the
          * message the caller owns, so the encode is still allocation-free. */
         sofab::OStreamView os{buf, sizeof buf};
-        const unsigned long before = g_allocCount;
+        const size_t before = g_allocCount;
         CHECK(d.serialize(os).code() == sofab::Error::None, "measure: the dynamic encode succeeds");
         CHECK(g_allocCount == before,
               "measure: a complete encode of a growable-storage message allocates nothing");
@@ -5653,7 +5660,7 @@ static void allocationMeasurement()
                                   for (uint8_t b : chunk) sinkOut[sinkLen++] = b;
                               },
                               tiny, sizeof tiny, 0);
-        const unsigned long before = g_allocCount;
+        const size_t before = g_allocCount;
         CHECK(f.serialize(os).code() == sofab::Error::None, "measure: the streamed encode succeeds");
         (void)os.flush();
         CHECK(os.ok(), "measure: and flushes");
@@ -5671,7 +5678,7 @@ static void allocationMeasurement()
     /* --- decode, complete, one-shot. --- */
     {
         auto is = std::make_unique<sofab::IStreamObject<FixedStoreMsg>>(kMaxSpan);
-        const unsigned long before = g_allocCount;
+        const size_t before = g_allocCount;
         CHECK(is->feed(wire.data(), wire.size()).complete(), "measure: the one-shot decode completes");
         CHECK(g_allocCount == before,
               "measure: a complete one-shot decode into heap-free storage allocates nothing");
@@ -5692,7 +5699,7 @@ static void allocationMeasurement()
      * runtime does not box the codec's values it MUST be zero." --- */
     {
         auto is = std::make_unique<sofab::IStreamObject<FixedStoreMsg>>(kMaxSpan);
-        const unsigned long before = g_allocCount;
+        const size_t before = g_allocCount;
         sofab::Error last = sofab::Error::None;
         for (size_t i = 0; i < wire.size(); ++i) last = is->feed(wire.data() + i, 1).code();
         CHECK(last == sofab::Error::None, "measure: the byte-at-a-time decode completes");
@@ -5706,7 +5713,7 @@ static void allocationMeasurement()
         for (size_t step = 1; step <= wire.size(); ++step)
         {
             auto is = std::make_unique<sofab::IStreamObject<FixedStoreMsg>>(kMaxSpan);
-            const unsigned long before = g_allocCount;
+            const size_t before = g_allocCount;
             sofab::Error last = sofab::Error::Incomplete;
             for (size_t i = 0; i < wire.size(); i += step)
                 last = is->feed(wire.data() + i, std::min(step, wire.size() - i)).code();
@@ -5739,8 +5746,8 @@ static void allocationMeasurement()
         }
         big.resize(big.size() + 65536, 0x41);
         auto is = std::make_unique<sofab::IStreamObject<TinyBlobMsg>>(kMaxSpan);
-        const unsigned long before = g_allocCount;
-        const unsigned long bytesBefore = g_allocBytes;
+        const size_t before = g_allocCount;
+        const size_t bytesBefore = g_allocBytes;
         auto r1 = is->feed(big.data(), 8);
         auto r2 = is->feed(big.data() + 8, big.size() - 8);
         CHECK(r1.code() == sofab::Error::InvalidArgument &&
@@ -5778,7 +5785,7 @@ static void heapFreeStorage()
 
     /* --- 2. decode into the heap-free destination allocates NOTHING --- */
     FixedStoreMsg in;
-    const unsigned long before = g_allocCount;
+    const size_t before = g_allocCount;
     {
         sofab::IStreamObject<FixedStoreMsg> is{kMaxSpan};
         CHECK(is.feed(fb, fos.bytesUsed()).complete(), "heapfree: decode completes");
@@ -6854,7 +6861,9 @@ static void toleranceInput()
         const std::vector<uint8_t> w = {0x88, 0x00, 0x2a};
         uint64_t got = 0;
         sofab::id gotId = 999;
-        sofab::IStreamInline is([&](sofab::id id, size_t, size_t) { gotId = id; sofab::read(is, got); }, kMaxSpan);
+        sofab::IStreamInline *self = nullptr;
+        sofab::IStreamInline is([&](sofab::id id, size_t, size_t) { gotId = id; sofab::read(*self, got); }, kMaxSpan);
+        self = &is;
         auto r = is.feed(w.data(), w.size());
         CHECK(r.complete(), "tolerance: a non-minimal field header decodes COMPLETE, not INVALID");
         CHECK(gotId == 1 && got == 42, "tolerance: and denotes the same field and value");
@@ -6865,7 +6874,9 @@ static void toleranceInput()
     {
         const std::vector<uint8_t> w = {0x0a, 0x8a, 0x00, 'x'};
         std::string got;
-        sofab::IStreamInline is([&](sofab::id, size_t, size_t) { sofab::readStringCapped(is, got, kAnyLen); }, kMaxSpan);
+        sofab::IStreamInline *self = nullptr;
+        sofab::IStreamInline is([&](sofab::id, size_t, size_t) { sofab::readStringCapped(*self, got, kAnyLen); }, kMaxSpan);
+        self = &is;
         auto r = is.feed(w.data(), w.size());
         CHECK(r.complete(), "tolerance: a non-minimal fixlen_word decodes COMPLETE");
         CHECK(got == "x", "tolerance: and denotes the same payload length");
@@ -6876,7 +6887,9 @@ static void toleranceInput()
     {
         const std::vector<uint8_t> w = {0x0b, 0x82, 0x00, 0x01, 0x02};
         std::vector<uint32_t> got;
-        sofab::IStreamInline is([&](sofab::id, size_t, size_t) { sofab::readArrayCapped(is, got, kAnyCount); }, kMaxSpan);
+        sofab::IStreamInline *self = nullptr;
+        sofab::IStreamInline is([&](sofab::id, size_t, size_t) { sofab::readArrayCapped(*self, got, kAnyCount); }, kMaxSpan);
+        self = &is;
         auto r = is.feed(w.data(), w.size());
         CHECK(r.complete(), "tolerance: a non-minimal element count decodes COMPLETE");
         CHECK(got.size() == 2 && got[0] == 1 && got[1] == 2,
@@ -6929,7 +6942,9 @@ static void toleranceInput()
     {
         const std::vector<uint8_t> w = {0x02, 0x84}; /* id 0 fixlen; word byte 0: subtype 4 */
         std::string got;
-        sofab::IStreamInline is([&](sofab::id, size_t, size_t) { sofab::readStringCapped(is, got, kAnyLen); }, kMaxSpan);
+        sofab::IStreamInline *self = nullptr;
+        sofab::IStreamInline is([&](sofab::id, size_t, size_t) { sofab::readStringCapped(*self, got, kAnyLen); }, kMaxSpan);
+        self = &is;
         auto r = is.feed(w.data(), w.size());
         CHECK(r.incomplete() && !r.invalid(),
               "tolerance: a fixlen_word cut after a reserved-subtype first byte is INCOMPLETE");
@@ -6954,11 +6969,13 @@ static void toleranceInput()
             std::string sink;
             std::vector<uint32_t> arr;
             uint64_t u = 0;
+            sofab::IStreamInline *self = nullptr;
             sofab::IStreamInline is([&](sofab::id, size_t, size_t) {
-                sofab::read(is, u);
-                sofab::readStringCapped(is, sink, kAnyLen);
-                sofab::readArrayCapped(is, arr, kAnyCount);
+                sofab::read(*self, u);
+                sofab::readStringCapped(*self, sink, kAnyLen);
+                sofab::readArrayCapped(*self, arr, kAnyCount);
             }, kMaxSpan);
+            self = &is;
             sofab::Error last = sofab::Error::None;
             for (uint8_t b : w) last = is.feed(&b, 1).code();
             if (last != sofab::Error::None) allComplete = false;
@@ -8868,7 +8885,7 @@ static void rowSeqCollector()
     {
         sofab::IStreamObject<RowSeqMsg> in{kMaxSpan};
         auto w = fromHex("1e 0e 020a41 07 07");
-        const unsigned long afterCtor = g_allocCount;
+        const size_t afterCtor = g_allocCount;
         auto r = in.feed(w.data(), w.size());
         CHECK(r.complete() && (*in).fixed.size() == 2 && (*in).fixed[1].size() == 1,
               "RowSeq<InlineVector>: the row lands at id 1");

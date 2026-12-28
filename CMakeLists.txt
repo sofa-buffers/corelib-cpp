@@ -52,7 +52,10 @@ if(SOFAB_BUILD_TESTING)
     # The library is C++ only; the tests' JSON helper is C.
     enable_language(C)
     add_subdirectory(test)
-    add_subdirectory(bench)
+    # The benchmarks read the process CPU clock and need GCC or Clang flags.
+    if(NOT MSVC)
+        add_subdirectory(bench)
+    endif()
 endif()
 
 # API documentation (Doxygen). Mirrors the C/C++ corelib's `doc` target so the CI

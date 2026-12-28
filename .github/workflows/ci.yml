@@ -111,6 +111,27 @@ jobs:
       - name: Build as a consumer
         run: CC=${{ matrix.cc }} CXX=${{ matrix.cxx }} test/consumer/run.sh
 
+  msvc:
+    name: MSVC (${{ matrix.build_type }})
+    needs: [gate]
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        build_type: [ Debug, Release ]
+    steps:
+      # The tests compare checked-in bytes.
+      - run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v7
+
+      - name: Build and test
+        run: |
+          cmake -S . -B build
+          cmake --build build --config ${{ matrix.build_type }} --parallel
+          ctest --test-dir build -C ${{ matrix.build_type }} --output-on-failure
+
   # The oldest GCC and Clang the README promises: Ubuntu 22.04 ships exactly
   # those two.
   oldest-compilers:
