@@ -1310,7 +1310,13 @@ struct NegReadMsg : sofab::IStreamMessage
 /* --- encode --- */
 
 template <typename Vec, typename Src>
-Vec castVec(const Src &src) { return Vec(src.begin(), src.end()); }
+Vec castVec(const Src &src)
+{
+    Vec out;
+    out.reserve(src.size());
+    for (auto v : src) out.push_back(static_cast<typename Vec::value_type>(v));
+    return out;
+}
 
 sofab::Error replay(sofab::OStreamImpl &os, const Op &op, bool keepFrames = true)
 {

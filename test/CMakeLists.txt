@@ -1,12 +1,20 @@
 enable_testing()
 
+# The library's warning level for its own tests, per compiler.
+if(MSVC)
+    set(SOFAB_TEST_WARNINGS /W3 /WX /utf-8 /EHsc /bigobj)
+    add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+else()
+    set(SOFAB_TEST_WARNINGS -Wall -Wextra -Wpedantic -Werror)
+endif()
+
 add_executable(test_roundtrip test_roundtrip.cpp)
 # -Wno-mismatched-new-delete: this TU *replaces* global operator new/delete with a
 # counting malloc/free pair (see the allocation hook in test_roundtrip.cpp). gcc 15
 # matches the std::malloc inside the replacement against the ::operator delete at
 # the call site and reports a mismatch, which it is not — the pair is consistent.
-target_compile_options(test_roundtrip PRIVATE -Wall -Wextra -Wpedantic -Werror
-    -Wno-mismatched-new-delete)
+target_compile_options(test_roundtrip PRIVATE ${SOFAB_TEST_WARNINGS}
+    $<$<NOT:$<BOOL:${MSVC}>>:-Wno-mismatched-new-delete>)
 # headerParsersEnforceCeilings() reads the header source itself: a copy of the
 # field-header parser that no entry point reaches cannot be caught by feeding
 # bytes, so the check that every decode site carries the §4.6/§4.8/§6.2 ceilings
@@ -14,11 +22,16 @@ target_compile_options(test_roundtrip PRIVATE -Wall -Wextra -Wpedantic -Werror
 target_compile_definitions(test_roundtrip PRIVATE
     SOFAB_HEADER_SOURCE_PATH="${PROJECT_SOURCE_DIR}/include/sofab/sofab.hpp")
 target_link_libraries(test_roundtrip PRIVATE sofab_cpp)
+if(MSVC)
+    # The checked iterators of a Debug build allocate per container, which the
+    # allocation counts here would see.
+    target_compile_definitions(test_roundtrip PRIVATE _ITERATOR_DEBUG_LEVEL=0)
+endif()
 add_test(NAME test_roundtrip COMMAND test_roundtrip)
 
 # sofab::bitsEqual: bit-pattern equality of float arrays (the default-omission test).
 add_executable(test_bits_equal test_bits_equal.cpp)
-target_compile_options(test_bits_equal PRIVATE -Wall -Wextra -Wpedantic -Werror)
+target_compile_options(test_bits_equal PRIVATE ${SOFAB_TEST_WARNINGS})
 target_link_libraries(test_bits_equal PRIVATE sofab_cpp)
 add_test(NAME test_bits_equal COMMAND test_bits_equal)
 
@@ -26,7 +39,7 @@ add_test(NAME test_bits_equal COMMAND test_bits_equal)
 # real translation unit; the test also checks that README.md still shows exactly
 # these lines, so a documented example cannot drift from one that compiles.
 add_executable(test_readme_example test_readme_example.cpp)
-target_compile_options(test_readme_example PRIVATE -Wall -Wextra -Wpedantic -Werror)
+target_compile_options(test_readme_example PRIVATE ${SOFAB_TEST_WARNINGS})
 target_compile_definitions(test_readme_example PRIVATE
     SOFAB_README_PATH="${PROJECT_SOURCE_DIR}/README.md"
     SOFAB_SELF_PATH="${CMAKE_CURRENT_LIST_DIR}/test_readme_example.cpp")
@@ -41,7 +54,10 @@ add_executable(test_vectors
 target_include_directories(test_vectors PRIVATE ${CMAKE_CURRENT_LIST_DIR}/shared)
 target_compile_definitions(test_vectors PRIVATE
     SOFAB_TEST_VECTORS_PATH="${PROJECT_SOURCE_DIR}/assets/test_vectors.json")
-target_compile_options(test_vectors PRIVATE -Wall -Wextra -Werror)
+target_compile_options(test_vectors PRIVATE ${SOFAB_TEST_WARNINGS})
+if(NOT MSVC)
+    target_compile_options(test_vectors PRIVATE -Wno-pedantic)
+endif()
 target_link_libraries(test_vectors PRIVATE sofab_cpp)
 add_test(NAME test_vectors COMMAND test_vectors)
 

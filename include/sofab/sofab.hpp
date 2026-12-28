@@ -46,6 +46,18 @@
 
 #include "sofab/bits_equal.hpp"
 
+/* MSVC warns about the GNU spellings, and ignores the standard
+ * [[no_unique_address]] for the sake of its ABI. */
+#if defined(_MSC_VER) && !defined(__clang__)
+#define SOFAB_ALWAYS_INLINE [[msvc::forceinline]]
+#define SOFAB_COLD_NOINLINE [[msvc::noinline]]
+#define SOFAB_NO_UNIQUE_ADDRESS [[msvc::no_unique_address]]
+#else
+#define SOFAB_ALWAYS_INLINE [[gnu::always_inline]]
+#define SOFAB_COLD_NOINLINE [[gnu::cold, gnu::noinline]]
+#define SOFAB_NO_UNIQUE_ADDRESS [[no_unique_address]]
+#endif
+
 /**
  * @def SOFAB_STRICT_UTF8
  * @brief Compile-time gate for strict UTF-8 validation of `string` payloads
@@ -582,7 +594,7 @@ namespace sofab
                     while (i + 8 <= len)
                     {
                         uint64_t w;
-                        __builtin_memcpy(&w, data + i, 8);
+                        std::memcpy(&w, data + i, 8);
                         if (w & 0x8080808080808080ULL) break;
                         i += 8;
                     }
@@ -612,7 +624,7 @@ namespace sofab
         struct NoSizer
         {
             template <typename D>
-            [[gnu::always_inline]] constexpr void operator()(D &, size_t) const noexcept {}
+            SOFAB_ALWAYS_INLINE constexpr void operator()(D &, size_t) const noexcept {}
         };
 
         /**
@@ -2217,7 +2229,7 @@ namespace sofab
          *
          * @return A Result carrying @ref Error::InvalidArgument.
          */
-        [[gnu::cold, gnu::noinline]] Result rejectArgument() noexcept
+        SOFAB_COLD_NOINLINE Result rejectArgument() noexcept
         {
             return Result{*this, latch(Error::InvalidArgument)};
         }
@@ -3257,7 +3269,7 @@ namespace sofab
          * generator's cpp-cpp decode row with the body byte-identical (#133). The
          * attribute states the intent the budget can no longer be trusted to infer;
          * `finishField` above already carries it for the same reason. */
-        [[gnu::always_inline]] static inline bool getVarintWindowed(const uint8_t *&p, uint64_t &out, bool *overflow) noexcept
+        SOFAB_ALWAYS_INLINE static inline bool getVarintWindowed(const uint8_t *&p, uint64_t &out, bool *overflow) noexcept
         {
             /* Read the first eight bytes as one word and locate the terminator by
              * its clear continuation bit. Everything past it belongs to whatever
@@ -3353,7 +3365,7 @@ namespace sofab
          * generator's cpp-cpp decode row with the body byte-identical (#133). The
          * attribute states the intent the budget can no longer be trusted to infer;
          * `finishField` above already carries it for the same reason. */
-        [[gnu::always_inline]] static inline bool getVarint(const uint8_t *&p, const uint8_t *end, uint64_t &out,
+        SOFAB_ALWAYS_INLINE static inline bool getVarint(const uint8_t *&p, const uint8_t *end, uint64_t &out,
                               bool *overflow = nullptr) noexcept
         {
             /* One byte is the overwhelmingly common case away from array
@@ -3947,7 +3959,7 @@ namespace sofab
          * @param fieldId Its id, for the path entry a suspension records.
          * @return `false` when the level must return.
          */
-        [[gnu::always_inline]] inline bool finishField(const uint8_t *fieldStart,
+        SOFAB_ALWAYS_INLINE inline bool finishField(const uint8_t *fieldStart,
                                                        const uint8_t *payload,
                                                        sofab::id fieldId) noexcept
         {
@@ -4810,7 +4822,7 @@ namespace sofab
          *         On `false` either @ref error_ (a > 64-bit varint, or an id past
          *         @ref ID_MAX) or @ref incomplete_ (the word is cut short) is set.
          */
-        [[gnu::always_inline]] inline bool parseFieldTag() noexcept
+        SOFAB_ALWAYS_INLINE inline bool parseFieldTag() noexcept
         {
             uint64_t header;
             bool ovf = false;
@@ -4844,7 +4856,7 @@ namespace sofab
          *         @ref fixLen_, @ref count_ and @ref fixType_ set. On `false`
          *         either @ref error_ or @ref incomplete_ is set.
          */
-        [[gnu::always_inline]] inline bool parseFieldMeta() noexcept
+        SOFAB_ALWAYS_INLINE inline bool parseFieldMeta() noexcept
         {
             fixLen_ = 0; count_ = 0;
             bool ovf = false;
@@ -5295,8 +5307,8 @@ namespace sofab
                  * @ref pathId_ after a chunk boundary is the SAME occurrence, so
                  * resetting the collector here would throw away the elements that
                  * already arrived with the earlier chunks. */
-                if (!replay_)
-                    if constexpr (requires { value.prepare(); }) value.prepare();
+                if constexpr (requires { value.prepare(); })
+                    if (!replay_) value.prepare();
                 /* §5.1: in a wrapper sequence the element id IS its index, so the
                  * bound belongs to the stream rather than to the collector, where a
                  * truncated element would outrun it. A collector declares it by
@@ -6391,7 +6403,7 @@ namespace sofab
         struct FitDest
         {
             template <typename D>
-            [[gnu::always_inline]] void operator()(D &dst, size_t want) const noexcept { fitDest(dst, want); }
+            SOFAB_ALWAYS_INLINE void operator()(D &dst, size_t want) const noexcept { fitDest(dst, want); }
         };
 
         /**
@@ -7019,12 +7031,13 @@ namespace sofab
          * @ref IStreamImpl::read makes when it reads the row. `-1` for a row type
          * neither rule covers, which leaves the bound to the check below.
          */
-        static constexpr int elemWire = []() constexpr -> int {
-            if constexpr (std::is_base_of_v<IStreamMessage, Elem>)
+        // A template lambda: in a plain one MSVC also compiles the branch not taken.
+        static constexpr int elemWire = []<typename E>() constexpr -> int {
+            if constexpr (std::is_base_of_v<IStreamMessage, E>)
                 return static_cast<int>(detail::Wire::SequenceStart);
-            else if constexpr (requires { typename Elem::value_type; })
+            else if constexpr (requires { typename E::value_type; })
             {
-                using RowElem = typename Elem::value_type;
+                using RowElem = typename E::value_type;
                 /* A `bool` row lands in the unsigned arm: §4.4 lowers a boolean
                  * onto the unsigned varint, and `std::is_unsigned_v<bool>` holds. */
                 if constexpr (std::is_integral_v<RowElem>)
@@ -7037,7 +7050,7 @@ namespace sofab
             }
             else
                 return -1;
-        }();
+        }.template operator()<Elem>();
 
         /** §7.4 replace-whole, and absent ⇒ never called: @copydoc StringSeq::prepare */
         void prepare() noexcept { if (out) out->clear(); }
@@ -7191,7 +7204,7 @@ namespace sofab
         /** @copydoc StringSeq::dynCap */
         long dynCap;
         /** The row read (@p Reader). */
-        [[no_unique_address]] Reader readRow;
+        SOFAB_NO_UNIQUE_ADDRESS Reader readRow;
 
         /** @copydoc StringSeq::elemDestCap */
         static constexpr long elemDestCap = detail::destCapacity<C>();
