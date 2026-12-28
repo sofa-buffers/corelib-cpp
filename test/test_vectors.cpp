@@ -45,6 +45,12 @@ static constexpr sofab::Limits kMaxSpan{SIZE_MAX};
 #include <string>
 #include <vector>
 
+// std::make_shared<T[]> needs GCC 12's standard library; GCC 11 is supported.
+static std::shared_ptr<uint8_t[]> makeBuffer(size_t size)
+{
+    return std::shared_ptr<uint8_t[]>(new uint8_t[size]());
+}
+
 #ifndef SOFAB_TEST_VECTORS_PATH
 #error "SOFAB_TEST_VECTORS_PATH must point at assets/test_vectors.json"
 #endif
@@ -635,7 +641,7 @@ std::vector<uint8_t> growthWire(const GrowthCase &c)
     sofab::OStream os([&out](std::span<const uint8_t> chunk) {
                           out.insert(out.end(), chunk.begin(), chunk.end());
                       },
-                      std::make_shared<uint8_t[]>(4096), 4096);
+                      makeBuffer(4096), 4096);
     os.sequenceBeginLazy(c.fieldId);
     for (const GrowthDeliver &d : c.deliver)
     {
@@ -1351,7 +1357,7 @@ bool encode(const Vector &v, size_t tiny, std::string &err)
     std::vector<uint8_t> out;
     if (tiny == 0)
     {
-        sofab::OStream os(std::make_shared<uint8_t[]>(4096), 4096);
+        sofab::OStream os(makeBuffer(4096), 4096);
         for (const Op &op : v.ops)
             if (replay(os, op) != sofab::Error::None) { err = "encode error"; return false; }
         out.assign(os.data(), os.data() + os.bytesUsed());
@@ -1359,7 +1365,7 @@ bool encode(const Vector &v, size_t tiny, std::string &err)
     else
     {
         std::vector<uint8_t> acc;
-        auto buf = std::make_shared<uint8_t[]>(tiny);
+        auto buf = makeBuffer(tiny);
         sofab::OStream os([&acc](std::span<const uint8_t> chunk) {
             acc.insert(acc.end(), chunk.begin(), chunk.end());
         }, buf, tiny);
@@ -1384,7 +1390,7 @@ bool encodeDropping(const Vector &v, std::string &err)
     if (v.contentless && !v.hasSparse)
     { err = "vector has an empty sequence but no serialized_sparse column"; return false; }
 
-    sofab::OStream os(std::make_shared<uint8_t[]>(4096), 4096);
+    sofab::OStream os(makeBuffer(4096), 4096);
     for (const Op &op : v.ops)
         if (replay(os, op, /*keepFrames=*/false) != sofab::Error::None) { err = "encode error"; return false; }
     if (os.bytesUsed() != want.size() ||
@@ -1589,7 +1595,7 @@ bool decode(const Vector &v, bool oneByte, std::string &err, const std::vector<u
 
 bool roundtrip(const Vector &v, std::string &err)
 {
-    sofab::OStream os(std::make_shared<uint8_t[]>(4096), 4096);
+    sofab::OStream os(makeBuffer(4096), 4096);
     for (const Op &op : v.ops)
         if (replay(os, op) != sofab::Error::None) { err = "rt encode"; return false; }
     Vector tmp = v;
@@ -1812,7 +1818,7 @@ int main()
         }
         /* encode: writing the raw payload as a string field must be refused. */
         {
-            sofab::OStream os(std::make_shared<uint8_t[]>(256), 256);
+            sofab::OStream os(makeBuffer(256), 256);
             std::string_view sv(reinterpret_cast<const char *>(nv.payload.data()), nv.payload.size());
             auto w = os.write(nv.id, sv);
             run(w.code() == sofab::Error::InvalidArgument,
@@ -2249,7 +2255,7 @@ int main()
              * JSON — feeding the expectation back in makes `reencoded_hex` match
              * trivially and leaves the decode half unverified. The byte check
              * above is what makes reading `m.dst` as `bool` legal here. */
-            sofab::OStream os(std::make_shared<uint8_t[]>(64), 64);
+            sofab::OStream os(makeBuffer(64), 64);
             const sofab::Error wcode =
                 (n == 1 ? os.write(c.fieldId, m.dst[0])
                         : os.write(c.fieldId, std::span<const bool>{m.dst, n})).code();
