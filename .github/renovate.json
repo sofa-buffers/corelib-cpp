@@ -2,5 +2,76 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "config:recommended"
+  ],
+  "packageRules": [
+    {
+      "description": "What a user of this library has to install or run stays at the safe minimum: raising it needs approval in the Dependency Dashboard. Security fixes are not held back (vulnerabilityAlerts skips the approval). Test tools, CI and lockfiles update as usual.",
+      "matchManagers": [
+        "cargo",
+        "npm",
+        "pep621",
+        "poetry",
+        "gomod",
+        "maven"
+      ],
+      "matchDepTypes": [
+        "dependencies",
+        "build-dependencies",
+        "peerDependencies",
+        "optionalDependencies",
+        "engines",
+        "project.dependencies",
+        "project.optional-dependencies",
+        "requires-python",
+        "build-system.requires",
+        "require",
+        "indirect",
+        "golang",
+        "toolchain",
+        "compile",
+        "runtime",
+        "provided"
+      ],
+      "dependencyDashboardApproval": true
+    },
+    {
+      "description": "The same for Dart: runtime dependencies and the SDK floor.",
+      "matchManagers": [
+        "pub"
+      ],
+      "matchDepTypes": [
+        "dependencies"
+      ],
+      "dependencyDashboardApproval": true
+    },
+    {
+      "description": "The same for the Dart SDK constraint.",
+      "matchManagers": [
+        "pub"
+      ],
+      "matchDepNames": [
+        "dart",
+        "flutter"
+      ],
+      "dependencyDashboardApproval": true
+    },
+    {
+      "description": "The same for NuGet: what the library project references.",
+      "matchManagers": [
+        "nuget"
+      ],
+      "matchFileNames": [
+        "src/**"
+      ],
+      "dependencyDashboardApproval": true
+    },
+    {
+      "description": "The ppc64 leg stays on ubuntu-24.04: 26.04 has no qemu-user-static.",
+      "matchDatasources": [
+        "github-runners"
+      ],
+      "matchCurrentValue": "24.04",
+      "enabled": false
+    }
   ]
 }
