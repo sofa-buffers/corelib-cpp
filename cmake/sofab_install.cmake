@@ -19,11 +19,17 @@ configure_package_config_file(
     ${CMAKE_CURRENT_BINARY_DIR}/sofa-buffers-corelib-cpp-config.cmake
     INSTALL_DESTINATION ${SOFAB_INSTALL_CMAKEDIR})
 
+# Header-only, so the package is valid for any architecture (CMake 3.14+).
+set(SOFAB_ARCH_INDEPENDENT "")
+if(NOT CMAKE_VERSION VERSION_LESS 3.14)
+    set(SOFAB_ARCH_INDEPENDENT ARCH_INDEPENDENT)
+endif()
+
 write_basic_package_version_file(
     ${CMAKE_CURRENT_BINARY_DIR}/sofa-buffers-corelib-cpp-config-version.cmake
     VERSION ${PROJECT_VERSION}
     COMPATIBILITY SameMajorVersion
-    ARCH_INDEPENDENT)
+    ${SOFAB_ARCH_INDEPENDENT})
 
 install(FILES
     ${CMAKE_CURRENT_BINARY_DIR}/sofa-buffers-corelib-cpp-config.cmake

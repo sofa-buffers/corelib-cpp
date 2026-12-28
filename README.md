@@ -71,6 +71,8 @@ target `sofa-buffers::corelib` and `#include <sofab/…>`.
 
 #### CMake
 
+Needs CMake **3.12**+.
+
 ```cmake
 include(FetchContent)
 FetchContent_Declare(
