@@ -78,6 +78,38 @@ jobs:
       - name: Build as a consumer
         run: test/consumer/run.sh "$RUNNER_TEMP/cmake/bin/cmake"
 
+  # The Conan package the README offers, on the oldest Conan the recipe allows and
+  # the newest.
+  conan:
+    name: Conan (${{ matrix.conan }})
+    needs: [gate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        conan: ['2.0.0', newest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.conan == 'newest' && '3.x' || '3.11' }}
+
+      - name: Install Conan and CMake
+        run: pip install cmake "conan${{ matrix.conan != 'newest' && format('=={0}', matrix.conan) || '' }}"
+
+      - name: Use a compiler Conan 2.0.0 knows
+        if: matrix.conan != 'newest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++-12
+          echo "CC=gcc-12" >> "$GITHUB_ENV"
+          echo "CXX=g++-12" >> "$GITHUB_ENV"
+
+      - name: Build as a consumer of the package
+        run: test/consumer/conan.sh
+
   # The distribution compilers above lag behind; Arch ships the current GCC,
   # Clang and CMake releases.
   newest-compilers:
