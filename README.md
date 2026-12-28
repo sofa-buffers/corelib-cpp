@@ -29,7 +29,7 @@ code with it and is tuned for raw throughput — see
 ### Requirements
 
 - A **C++20** compiler — GCC 11+, Clang 14+, or MSVC 19.30+.
-- CMake **3.10+** for the tests, benchmarks and docs. The library is
+- CMake **3.12+** for the tests, benchmarks and docs. The library is
   header-only and needs no build step.
 
 ### Dependencies
@@ -50,6 +50,7 @@ green.
 | x86_64 (little endian) | GCC, Debug and Release | build + test suite |
 | x86_64 (little endian) | Clang, Debug and Release | build + test suite |
 | x86_64 (little endian) | GCC and Clang, Release + LTO | build + test suite |
+| x86_64 (little endian) | GCC 11 and Clang 14; newest GCC and Clang | build + test suite |
 | ppc64 (big endian) | GCC, cross + static | build + test suite under QEMU |
 
 The LTO leg builds everything with `-O3 -flto -fstrict-aliasing` and runs the

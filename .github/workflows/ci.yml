@@ -1,6 +1,11 @@
 name: CI
 
 on:
+  # A new compiler, runtime or runner image can break this library without a
+  # commit here, so the whole pipeline also runs every Monday.
+  schedule:
+    - cron: "30 2 * * 1"
+  workflow_dispatch:
   push:
     branches: [ main ]
   pull_request:
@@ -72,6 +77,70 @@ jobs:
 
       - name: Build as a consumer
         run: test/consumer/run.sh "$RUNNER_TEMP/cmake/bin/cmake"
+
+  # The distribution compilers above lag behind; Arch ships the current GCC,
+  # Clang and CMake releases.
+  newest-compilers:
+    name: newest compilers (${{ matrix.cc }})
+    needs: [gate]
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { cc: gcc, cxx: g++ }
+          - { cc: clang, cxx: clang++ }
+    steps:
+      - name: Install the toolchain
+        run: pacman -Syu --noconfirm --needed gcc clang cmake make git python diffutils
+
+      - uses: actions/checkout@v7
+
+      - name: Build and test
+        run: |
+          ${{ matrix.cxx }} --version
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=${{ matrix.cc }} \
+            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          cmake --build build --parallel "$(nproc)"
+          ctest --test-dir build --output-on-failure
+
+      - name: Build as a consumer
+        run: CC=${{ matrix.cc }} CXX=${{ matrix.cxx }} test/consumer/run.sh
+
+  # The oldest GCC and Clang the README promises: Ubuntu 22.04 ships exactly
+  # those two.
+  oldest-compilers:
+    name: oldest compilers (${{ matrix.cxx }})
+    needs: [gate]
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { cc: gcc-11, cxx: g++-11 }
+          - { cc: clang-14, cxx: clang++-14 }
+    steps:
+      - name: Install the toolchain
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git cmake make g++-11 clang-14 python3
+
+      - uses: actions/checkout@v7
+
+      - name: Build and test
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=${{ matrix.cc }} \
+            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          cmake --build build --parallel "$(nproc)"
+          ctest --test-dir build --output-on-failure
 
   # ---- moved from build-gcc-x86_64.yaml
   gcc-x86_64:
@@ -264,8 +333,7 @@ jobs:
   ppc64-be:
     needs: [gate]
     name: ppc64 (big endian)
-    # Ubuntu 26.04 dropped qemu-user-static.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     # A hung step must fail fast and name itself: only 20 Actions jobs can run
     # at once across this family, and a job left on the 360-minute default
     # holds one of those slots away from every other repo. The value below is
@@ -283,7 +351,7 @@ jobs:
           for i in 1 2 3; do
             sudo apt-get update \
               && sudo apt-get install -y --no-install-recommends \
-                   cmake g++-powerpc64-linux-gnu gcc-powerpc64-linux-gnu qemu-user-static \
+                   cmake g++-powerpc64-linux-gnu gcc-powerpc64-linux-gnu qemu-user-binfmt \
               && exit 0
             echo "::warning::apt attempt $i failed, retrying in 15s"
             sleep 15
