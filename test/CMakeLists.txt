@@ -35,6 +35,19 @@ target_compile_options(test_bits_equal PRIVATE ${SOFAB_TEST_WARNINGS})
 target_link_libraries(test_bits_equal PRIVATE sofab_cpp)
 add_test(NAME test_bits_equal COMMAND test_bits_equal)
 
+# §6.5: every NaN leaves the encoder as the canonical one. Built a second time
+# with -ffast-math, which allows a compiler to drop a floating-point test for NaN.
+add_executable(test_canonical_nan test_canonical_nan.cpp)
+target_compile_options(test_canonical_nan PRIVATE ${SOFAB_TEST_WARNINGS})
+target_link_libraries(test_canonical_nan PRIVATE sofab_cpp)
+add_test(NAME test_canonical_nan COMMAND test_canonical_nan)
+if(NOT MSVC)
+    add_executable(test_canonical_nan_fast_math test_canonical_nan.cpp)
+    target_compile_options(test_canonical_nan_fast_math PRIVATE ${SOFAB_TEST_WARNINGS} -ffast-math)
+    target_link_libraries(test_canonical_nan_fast_math PRIVATE sofab_cpp)
+    add_test(NAME test_canonical_nan_fast_math COMMAND test_canonical_nan_fast_math)
+endif()
+
 # The README's generator example, compiled and run. The example lives here as a
 # real translation unit; the test also checks that README.md still shows exactly
 # these lines, so a documented example cannot drift from one that compiles.
@@ -89,5 +102,6 @@ set_tests_properties(test_vendored_provenance PROPERTIES SKIP_RETURN_CODE 77)
 if(SOFAB_ENABLE_COVERAGE)
     target_link_libraries(test_roundtrip PRIVATE sofab_coverage)
     target_link_libraries(test_bits_equal PRIVATE sofab_coverage)
+    target_link_libraries(test_canonical_nan PRIVATE sofab_coverage)
     target_link_libraries(test_vectors PRIVATE sofab_coverage)
 endif()

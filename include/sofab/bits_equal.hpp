@@ -3,10 +3,10 @@
  * @brief Bit-pattern equality for float arrays (`sofab::bitsEqual`).
  *
  * A generated encoder omits a field iff its value equals its declared default
- * (MESSAGE_SPEC §2), and CORELIB_PLAN §4.6 makes floats round-trip bit for bit.
- * An IEEE `==` over the elements contradicts both: `-0.0 == +0.0`, so an array
- * `[-0.0, 1.5]` would be taken for the default `[0.0, 1.5]` and its first element
- * dropped, and `NaN != NaN` would write a default array that holds a NaN.
+ * (MESSAGE_SPEC §2), and CORELIB_PLAN §4.6 makes every float but NaN round-trip bit
+ * for bit. An IEEE `==` over the elements contradicts both: `-0.0 == +0.0`, so an
+ * array `[-0.0, 1.5]` would be taken for the default `[0.0, 1.5]` and its first
+ * element dropped, and `NaN != NaN` would write a default array that holds a NaN.
  *
  * `bitsEqual` is the comparison the omission test needs: equal length and, at
  * every index, an identical IEEE-754 bit pattern (32 bits for `float`, 64 for

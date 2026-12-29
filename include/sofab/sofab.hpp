@@ -51,10 +51,12 @@
 #if defined(_MSC_VER) && !defined(__clang__)
 #define SOFAB_ALWAYS_INLINE [[msvc::forceinline]]
 #define SOFAB_COLD_NOINLINE [[msvc::noinline]]
+#define SOFAB_NOINLINE [[msvc::noinline]]
 #define SOFAB_NO_UNIQUE_ADDRESS [[msvc::no_unique_address]]
 #else
 #define SOFAB_ALWAYS_INLINE [[gnu::always_inline]]
 #define SOFAB_COLD_NOINLINE [[gnu::cold, gnu::noinline]]
+#define SOFAB_NOINLINE [[gnu::noinline]]
 #define SOFAB_NO_UNIQUE_ADDRESS [[no_unique_address]]
 #endif
 
@@ -408,6 +410,14 @@ namespace sofab
             return bits;
         }
 
+        /** @brief Load eight bytes as a 64-bit word in the byte order of the host. */
+        inline uint64_t loadNative64(const uint8_t *in) noexcept
+        {
+            uint64_t w;
+            std::memcpy(&w, in, sizeof w);
+            return w;
+        }
+
         /** @brief Load eight little-endian bytes as a 64-bit word (see @ref storeLittle64). */
         inline uint64_t loadLittle64(const uint8_t *in) noexcept
         {
@@ -470,12 +480,16 @@ namespace sofab
 
         /**
          * @brief Reinterpret a float/double as the unsigned integer holding its bits.
+         *
+         * Takes @p v by reference: under `-ffast-math` a compiler may assume that no
+         * NaN is ever passed by value.
+         *
          * @tparam F Floating-point type (`float` or `double`).
          * @param v Value whose object representation is extracted.
          * @return `uint32_t` for a 4-byte `F`, otherwise `uint64_t`.
          */
         template <std::floating_point F>
-        constexpr auto floatBits(F v) noexcept
+        constexpr auto floatBits(const F &v) noexcept
         {
             if constexpr (sizeof(F) == 4) return std::bit_cast<uint32_t>(v);
             else                          return std::bit_cast<uint64_t>(v);
@@ -491,6 +505,136 @@ namespace sofab
         constexpr F bitsFloat(U bits) noexcept
         {
             return std::bit_cast<F>(bits);
+        }
+
+        /**
+         * @brief The bits a float or double goes on the wire with (§6.5): its own,
+         *        or those of the one canonical NaN.
+         *
+         * Every NaN, whatever its sign, kind or payload, becomes `0x7FC00000` or
+         * `0x7FF8000000000000`; every other value keeps its exact bits. The test
+         * is an integer compare, because `-ffast-math` removes a floating-point one.
+         * The shift drops the sign, so only a NaN is above infinity.
+         *
+         * @tparam U `uint32_t` for a `float`, `uint64_t` for a `double`.
+         * @param bits The value as @ref floatBits returns it.
+         * @return The bits to write.
+         */
+        template <std::unsigned_integral U>
+        constexpr U wireBits(U bits) noexcept
+        {
+            constexpr U infinity = sizeof(U) == 4 ? U(0x7F800000u) : U(0x7FF0000000000000ull);
+            constexpr U nan      = sizeof(U) == 4 ? U(0x7FC00000u) : U(0x7FF8000000000000ull);
+            if (static_cast<U>(bits << 1) > static_cast<U>(infinity << 1)) [[unlikely]] return nan;
+            return bits;
+        }
+
+        /**
+         * @brief Test one 64-bit word of a float array for NaN: two `fp32` elements
+         *        or one `fp64`.
+         *
+         * Clears the sign of each element and adds the distance from infinity to
+         * the sign bit. Only a NaN is above infinity, so only a NaN carries into
+         * its sign bit, and no element carries out of its own lane. The results of
+         * many words can be ORed and tested once with @ref nanFound.
+         *
+         * @tparam F Element type (`float` or `double`).
+         */
+        template <std::floating_point F>
+        constexpr uint64_t nanMark(uint64_t word) noexcept
+        {
+            if constexpr (sizeof(F) == 4) return (word & 0x7FFFFFFF7FFFFFFFull) + 0x007FFFFF007FFFFFull;
+            else                          return (word & 0x7FFFFFFFFFFFFFFFull) + 0x000FFFFFFFFFFFFFull;
+        }
+        /** @brief True iff one of the words ORed into @p marks held a NaN (see @ref nanMark). */
+        template <std::floating_point F>
+        constexpr bool nanFound(uint64_t marks) noexcept
+        {
+            return (marks & (sizeof(F) == 4 ? 0x8000000080000000ull : 0x8000000000000000ull)) != 0;
+        }
+
+        /** @brief Payload size in bytes from which @ref holdsNan can scan a float array. */
+        inline constexpr size_t NAN_SCAN_BYTES = 64;
+
+        /** @brief OR the marks of the @ref NAN_SCAN_BYTES bytes at @p p into four accumulators. */
+        template <std::floating_point F>
+        SOFAB_ALWAYS_INLINE inline void markBlock(const uint8_t *p, uint64_t &a, uint64_t &b,
+                                                  uint64_t &c, uint64_t &d) noexcept
+        {
+            for (size_t i = 0; i < NAN_SCAN_BYTES; i += 32)
+            {
+                a |= nanMark<F>(loadNative64(p + i));
+                b |= nanMark<F>(loadNative64(p + i + 8));
+                c |= nanMark<F>(loadNative64(p + i + 16));
+                d |= nanMark<F>(loadNative64(p + i + 24));
+            }
+        }
+
+        /**
+         * @brief Look for a NaN in the object representation of a float array.
+         *
+         * There is no early exit: a NaN is rare, and a loop without one is what the
+         * compiler can vectorize. The four accumulators are part of that: GCC at
+         * -O2 vectorizes this form for both widths, but not a loop over one.
+         * Out of line, so the code around a call cannot change that.
+         *
+         * @tparam F Element type (`float` or `double`).
+         * @param p First byte of the elements.
+         * @param len Their size in bytes, at least @ref NAN_SCAN_BYTES.
+         */
+        template <std::floating_point F>
+        SOFAB_NOINLINE inline bool holdsNan(const uint8_t *p, size_t len) noexcept
+        {
+            uint64_t a = 0, b = 0, c = 0, d = 0;
+            for (size_t n = len / NAN_SCAN_BYTES; n > 0; --n, p += NAN_SCAN_BYTES) markBlock<F>(p, a, b, c, d);
+            /* A remainder is covered by one more block that ends with the array and
+             * overlaps the one before it. */
+            if (const size_t rest = len % NAN_SCAN_BYTES; rest != 0)
+                markBlock<F>(p + rest - NAN_SCAN_BYTES, a, b, c, d);
+            return nanFound<F>(a | b | c | d);
+        }
+
+        /**
+         * @brief Copy a short float array and look for a NaN on the way.
+         *
+         * Used up to @ref NAN_SCAN_BYTES, where a call to `memcpy` costs more than
+         * the copy. The words taken from the front and from the back may overlap,
+         * which covers every length without a loop.
+         *
+         * @tparam F Element type (`float` or `double`).
+         * @param out Destination, with at least @p len writable bytes.
+         * @param in First byte of the elements.
+         * @param len Their size in bytes: not 0, and at most @ref NAN_SCAN_BYTES.
+         * @return True iff an element is a NaN; @p out then holds bits that must
+         *         not go on the wire.
+         */
+        template <std::floating_point F>
+        SOFAB_ALWAYS_INLINE inline bool copyShortFloats(uint8_t *out, const uint8_t *in, size_t len) noexcept
+        {
+            const auto word = [out, in](size_t at) noexcept {
+                const uint64_t w = loadNative64(in + at);
+                std::memcpy(out + at, &w, sizeof w);
+                return nanMark<F>(w);
+            };
+            const auto pair = [out, in](size_t at) noexcept {
+                const uint64_t a = loadNative64(in + at), b = loadNative64(in + at + 8);
+                std::memcpy(out + at, &a, sizeof a);
+                std::memcpy(out + at + 8, &b, sizeof b);
+                return nanMark<F>(a) | nanMark<F>(b);
+            };
+            if constexpr (sizeof(F) == 4)
+                if (len < 8)
+                {
+                    uint32_t w;
+                    std::memcpy(&w, in, sizeof w);
+                    std::memcpy(out, &w, sizeof w);
+                    return nanFound<F>(nanMark<F>(w));
+                }
+            if (len <= 16) return nanFound<F>(word(0) | word(len - 8));
+            uint64_t marks = pair(0);
+            if (len > 32) marks |= pair(16) | pair(len - 32);
+            marks |= pair(len - 16);
+            return nanFound<F>(marks);
         }
 
         /**
@@ -1822,9 +1966,10 @@ namespace sofab
         }
 
         /**
-         * @brief Write a length-prefixed field (string, blob or other fixlen payload).
+         * @brief Write a length-prefixed field (string or blob).
          * @param fieldId Field identifier; must not exceed @ref ID_MAX.
-         * @param ft Payload sub-type (@ref Fix::String, @ref Fix::Blob, ...).
+         * @param ft Payload sub-type: @ref Fix::String or @ref Fix::Blob. A float goes
+         *           through @ref writeFloatScalar, which writes a NaN as §6.5 asks.
          * @param data Payload bytes.
          * @param len Payload length in bytes; must not exceed @ref FIXLEN_MAX.
          * @return @ref Error::InvalidArgument if @p fieldId or @p len is too large,
@@ -1864,33 +2009,38 @@ namespace sofab
 
         /**
          * @brief Write a single float or double as a little-endian fixlen field.
-         * @tparam F Floating-point type (`float` or `double`).
+         *
+         * A NaN is written as the canonical one (§6.5); every other value keeps its
+         * exact bits.
+         *
+         * @tparam U `uint32_t` for a `float`, `uint64_t` for a `double`.
          * @param fieldId Field identifier; must not exceed @ref ID_MAX.
-         * @param value Value to encode.
+         * @param value Value to encode, as @ref detail::floatBits returns it: an
+         *        integer argument carries every NaN, also under `-ffast-math`.
          * @return @ref Error::InvalidArgument if @p fieldId is too large,
          *         @ref Error::BufferFull on overflow, otherwise @ref Error::None.
          */
-        template <std::floating_point F>
-        [[nodiscard]] Error writeFloatScalar(sofab::id fieldId, F value) noexcept
+        template <std::unsigned_integral U>
+        [[nodiscard]] Error writeFloatScalar(sofab::id fieldId, U value) noexcept
         {
-            constexpr Fix ft = (sizeof(F) == 4) ? Fix::Fp32 : Fix::Fp64;
+            constexpr Fix ft = (sizeof(U) == 4) ? Fix::Fp32 : Fix::Fp64;
             if (fieldId > ID_MAX) [[unlikely]] return latch(Error::InvalidArgument);
             if (Error e = beforeContent(); e != Error::None) return e;
-            auto bits = detail::floatBits(value);
-            if (static_cast<size_t>(end_ - cursor_) >= 2 * detail::VARINT_MAX_BYTES + sizeof(F)) [[likely]]
+            const U bits = detail::wireBits(value);
+            if (static_cast<size_t>(end_ - cursor_) >= 2 * detail::VARINT_MAX_BYTES + sizeof(U)) [[likely]]
             {
                 uint8_t *o = cursor_;
                 o += encodeVarintPadded(o, headerWord(fieldId, Wire::Fixlen));
-                o += encodeVarintPadded(o, fixlenWord(sizeof(F), ft));
+                o += encodeVarintPadded(o, fixlenWord(sizeof(U), ft));
                 detail::storeLittleBits(o, bits);
-                cursor_ = o + sizeof(F);
+                cursor_ = o + sizeof(U);
                 return Error::None;
             }
             uint8_t tmp[20];
             size_t n = encodeVarint(tmp, headerWord(fieldId, Wire::Fixlen));
-            n += encodeVarint(tmp + n, fixlenWord(sizeof(F), ft));
+            n += encodeVarint(tmp + n, fixlenWord(sizeof(U), ft));
             detail::storeLittleBits(tmp + n, bits);
-            n += sizeof(F);
+            n += sizeof(U);
             return pushBytes(tmp, n);
         }
 
@@ -1992,8 +2142,10 @@ namespace sofab
         /**
          * @brief Write an array of floats or doubles as a count-prefixed fixlen array.
          *
-         * On little-endian hosts the payload is copied in one block since the wire
-         * layout matches native memory; on big-endian hosts each element is byte-swapped.
+         * Every NaN is written as the canonical one (§6.5); every other element
+         * keeps its exact bits. On little-endian hosts an array without a NaN is
+         * copied in one block, since the wire layout matches native memory;
+         * everything else goes element by element (@ref pushFloatRun).
          *
          * @tparam F Floating-point element type (`float` or `double`).
          * @param fieldId Field identifier; must not exceed @ref ID_MAX.
@@ -2031,21 +2183,89 @@ namespace sofab
             }
             if (elems.empty()) return Error::None; /* fixlen_word emitted; no payload */
 
+            return pushFloats(elems);
+        }
+
+        /**
+         * @brief Append the payload of a float array, each NaN as the canonical one
+         *        (§6.5) and every other element with its exact bits.
+         *
+         * Handles the short arrays and leaves the rest to @ref pushFloatRun. Out of
+         * line, so that the header words written in front of it stay cheap to
+         * inline: it stands where a call to `memcpy` would.
+         *
+         * @tparam F Floating-point element type (`float` or `double`).
+         * @param elems Elements to append; not empty.
+         * @return @ref Error::BufferFull on overflow, otherwise @ref Error::None.
+         */
+        template <std::floating_point F>
+        SOFAB_NOINLINE [[nodiscard]] Error pushFloats(std::span<const F> elems) noexcept
+        {
             if constexpr (std::endian::native == std::endian::little)
             {
-                /* wire bytes == native bytes: copy the whole payload at once */
-                return pushBytes(reinterpret_cast<const uint8_t *>(elems.data()), elems.size() * sizeof(F));
-            }
-            else
-            {
-                for (F v : elems)
+                const size_t len = elems.size_bytes();
+                if (len <= detail::NAN_SCAN_BYTES && static_cast<size_t>(end_ - cursor_) >= len
+                    && !detail::copyShortFloats<F>(cursor_, reinterpret_cast<const uint8_t *>(elems.data()), len))
                 {
-                    uint8_t tmp[sizeof(F)];
-                    detail::storeLittleBits(tmp, detail::floatBits(v));
-                    if (Error e = pushBytes(tmp, sizeof(F)); e != Error::None) return e;
+                    cursor_ += len;
+                    return Error::None;
                 }
-                return Error::None;
             }
+            return pushFloatRun(elems);
+        }
+
+        /**
+         * @brief The part of @ref pushFloats that is not worth its fast path: a long
+         *        array, one that holds a NaN, one that crosses a flush, and every
+         *        array on a big-endian host.
+         *
+         * On a little-endian host the wire bytes are the native ones for everything
+         * but a NaN, so whatever is known to hold none is copied as a block. Not
+         * marked cold: that would have GCC optimise its loops for size.
+         */
+        template <std::floating_point F>
+        SOFAB_NOINLINE [[nodiscard]] Error pushFloatRun(std::span<const F> elems) noexcept
+        {
+            constexpr bool native = std::endian::native == std::endian::little;
+            const auto clean = [](std::span<const F> run) noexcept {
+                return run.size_bytes() > detail::NAN_SCAN_BYTES
+                    && !detail::holdsNan<F>(reinterpret_cast<const uint8_t *>(run.data()), run.size_bytes());
+            };
+            if (native && clean(elems)) [[likely]]
+                return pushBytes(reinterpret_cast<const uint8_t *>(elems.data()), elems.size_bytes());
+
+            /* Block by block, so a few NaNs do not make a long array slow. */
+            constexpr size_t BLOCK = 8 * detail::NAN_SCAN_BYTES / sizeof(F);
+            while (!elems.empty())
+            {
+                const auto run = elems.first(elems.size() < BLOCK ? elems.size() : BLOCK);
+                elems = elems.subspan(run.size());
+                if (native && clean(run))
+                {
+                    if (Error e = pushBytes(reinterpret_cast<const uint8_t *>(run.data()), run.size_bytes());
+                        e != Error::None) return e;
+                }
+                else if (static_cast<size_t>(end_ - cursor_) >= run.size_bytes()) [[likely]]
+                {
+                    uint8_t *o = cursor_;
+                    for (const F &v : run)
+                    {
+                        detail::storeLittleBits(o, detail::wireBits(detail::floatBits(v)));
+                        o += sizeof(F);
+                    }
+                    cursor_ = o;
+                }
+                else
+                {
+                    for (const F &v : run)
+                    {
+                        uint8_t tmp[sizeof(F)];
+                        detail::storeLittleBits(tmp, detail::wireBits(detail::floatBits(v)));
+                        if (Error e = pushBytes(tmp, sizeof(F)); e != Error::None) return e;
+                    }
+                }
+            }
+            return Error::None;
         }
 
     public:
@@ -2285,8 +2505,8 @@ namespace sofab
             {
                 err = writeScalar(fieldId, Wire::Unsigned, value ? 1u : 0u);
             }
-            else if constexpr (std::is_same_v<T, float>)  { err = writeFloatScalar(fieldId, value); }
-            else if constexpr (std::is_same_v<T, double>) { err = writeFloatScalar(fieldId, value); }
+            else if constexpr (std::is_same_v<T, float>)  { err = writeFloatScalar(fieldId, detail::floatBits(value)); }
+            else if constexpr (std::is_same_v<T, double>) { err = writeFloatScalar(fieldId, detail::floatBits(value)); }
             else if constexpr (std::is_convertible_v<T, std::string_view>)
             {
                 std::string_view sv{value};

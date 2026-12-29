@@ -3,8 +3,8 @@
  * @brief Checks for sofab::bitsEqual, the bit-pattern equality of float arrays.
  *
  * The generated encoder omits an array field iff it equals its default, so the
- * comparison must see what the wire sees: `-0.0` is not `+0.0`, and a NaN equals
- * another NaN only when every bit, payload included, is the same.
+ * comparison is on bit patterns: `-0.0` is not `+0.0`, and a NaN equals another
+ * NaN only when every bit, payload included, is the same.
  *
  * SPDX-License-Identifier: MIT
  */
