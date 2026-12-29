@@ -508,6 +508,25 @@ namespace sofab
         }
 
         /**
+         * @brief Copy @p n little-endian floats or doubles off the wire.
+         * @param out Destination; may be null when @p n is 0.
+         * @param in First payload byte, at any alignment.
+         */
+        template <std::floating_point F>
+        inline void copyLittle(F *out, const uint8_t *in, size_t n) noexcept
+        {
+            using Bits = std::conditional_t<sizeof(F) == 4, uint32_t, uint64_t>;
+            if (n == 0) return;
+            /* The wire bytes are the native ones. memmove and not memcpy: where the
+             * schema bounds n, GCC turns a memcpy into `rep movs`, which is slower
+             * than the call at every length seen here. */
+            if constexpr (std::endian::native == std::endian::little)
+                std::memmove(out, in, n * sizeof(F));
+            else
+                for (size_t i = 0; i < n; ++i) out[i] = bitsFloat<F>(loadLittleBits<Bits>(in + i * sizeof(F)));
+        }
+
+        /**
          * @brief The bits a float or double goes on the wire with (§6.5): its own,
          *        or those of the one canonical NaN.
          *
@@ -635,6 +654,189 @@ namespace sofab
             if (len > 32) marks |= pair(16) | pair(len - 32);
             marks |= pair(len - 16);
             return nanFound<F>(marks);
+        }
+
+        /**
+         * @brief Write float array elements one by one: the bytes of the wire on any
+         *        host, and each NaN as the canonical one.
+         * @tparam F Element type (`float` or `double`).
+         * @param out Destination, with at least @p len writable bytes.
+         * @param in First byte of the elements.
+         * @param len Their size in bytes.
+         */
+        template <std::floating_point F>
+        inline void writeEachFloat(uint8_t *out, const uint8_t *in, size_t len) noexcept
+        {
+            std::conditional_t<sizeof(F) == 4, uint32_t, uint64_t> bits;
+            for (size_t i = 0; i < len; i += sizeof bits)
+            {
+                std::memcpy(&bits, in + i, sizeof bits);
+                storeLittleBits(out + i, wireBits(bits));
+            }
+        }
+
+        /**
+         * @brief Bytes that are searched for a NaN at once. Only a block that holds one
+         *        is written a second time.
+         */
+        inline constexpr size_t NAN_BLOCK_BYTES = 512;
+
+        /**
+         * @brief Copy a long float array, then repair the blocks that hold a NaN.
+         *
+         * The form for every little-endian CPU that @ref copyFloatsAvx2 is not for.
+         *
+         * @tparam F Element type (`float` or `double`).
+         * @param out Destination, with at least @p len writable bytes.
+         * @param in First byte of the elements.
+         * @param len Their size in bytes, at least @ref NAN_SCAN_BYTES.
+         */
+        template <std::floating_point F>
+        void copyLongFloats(uint8_t *out, const uint8_t *in, size_t len) noexcept
+        {
+            const bool clean = !holdsNan<F>(in, len);
+            std::memcpy(out, in, len);
+            if (clean) [[likely]] return;
+            for (size_t at = 0; at < len; at += NAN_BLOCK_BYTES)
+            {
+                /* the last block may be too short to scan: take in what precedes it */
+                const size_t from = len - at < NAN_SCAN_BYTES ? len - NAN_SCAN_BYTES : at;
+                const size_t n = len - from < NAN_BLOCK_BYTES ? len - from : NAN_BLOCK_BYTES;
+                if (holdsNan<F>(in + from, n)) [[unlikely]] writeEachFloat<F>(out + from, in + from, n);
+            }
+        }
+
+/* Not on Windows, where GCC does not keep the stack aligned for these vectors. */
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_WIN32)
+#define SOFAB_AVX2_FLOATS 1
+
+        /** @brief The vector type that the AVX2 test instruction takes. */
+        typedef long long Lanes256 [[gnu::vector_size(32)]];
+
+        /** @brief The integer vectors of @ref copyFloatsAvx2: aligned, at any address, and signed. */
+        template <std::floating_point F>
+        struct Lanes;
+        template <>
+        struct Lanes<float>
+        {
+            typedef uint32_t Vec [[gnu::vector_size(32), gnu::may_alias]];
+            typedef uint32_t Any [[gnu::vector_size(32), gnu::may_alias, gnu::aligned(1)]];
+            typedef int32_t Signed [[gnu::vector_size(32)]];
+        };
+        template <>
+        struct Lanes<double>
+        {
+            typedef uint64_t Vec [[gnu::vector_size(32), gnu::may_alias]];
+            typedef uint64_t Any [[gnu::vector_size(32), gnu::may_alias, gnu::aligned(1)]];
+            typedef int64_t Signed [[gnu::vector_size(32)]];
+        };
+
+        /**
+         * @brief Copy a long float array in one pass, with the NaN test of
+         *        @ref nanMark on 32 bytes at a time.
+         *
+         * The stores are aligned, which needs a second load per vector: the elements of
+         * one stored vector are not those of one tested vector. Compiled for AVX2
+         * whatever the flags of the including file are; the caller asks the CPU first.
+         * The vector types of the compiler are used and not `<immintrin.h>`, which
+         * would cost every including file compile time. GCC must be told not to tune
+         * for a CPU that splits 32-byte loads, as `-march=native` makes it do on some.
+         *
+         * @tparam F Element type (`float` or `double`).
+         * @param out Destination, with at least @p len writable bytes.
+         * @param in First byte of the elements.
+         * @param len Their size in bytes, at least @ref NAN_SCAN_BYTES.
+         */
+        template <std::floating_point F>
+#if defined(__clang__)
+        [[gnu::target("avx2"), gnu::noinline]]
+#else
+        [[gnu::target("avx2,tune=haswell"), gnu::noinline]]
+#endif
+        void copyFloatsAvx2(uint8_t *out, const uint8_t *in, size_t len) noexcept
+        {
+            using Vec = typename Lanes<F>::Vec;
+            using Any = typename Lanes<F>::Any;
+            using Signed = typename Lanes<F>::Signed;
+            using Bits = decltype(floatBits(F{}));
+            constexpr size_t W = sizeof(Vec);
+            constexpr Bits sign = Bits(1) << (8 * sizeof(Bits) - 1);
+            constexpr Bits infinity = sizeof(F) == 4 ? Bits(0x7F800000u) : Bits(0x7FF0000000000000ull);
+            constexpr Bits quiet = sizeof(F) == 4 ? Bits(0x7FC00000u) : Bits(0x7FF8000000000000ull);
+            const Vec magnitude = Vec{} + Bits(sign - 1);
+            const Vec gap = Vec{} + Bits(sign - 1 - infinity);
+
+            /* in + i is the next vector to test, out + shift + i the next to store */
+            *reinterpret_cast<Any *>(out) = *reinterpret_cast<const Any *>(in);
+            const size_t shift = W - (reinterpret_cast<uintptr_t>(out) & (W - 1));
+            size_t i = 0;
+            while (i < len)
+            {
+                const size_t left = len - i;
+                size_t from = i;
+                Vec marks = Vec{}, marks2 = Vec{};
+                if (left >= 3 * W)
+                {
+                    const size_t end = left - W < NAN_BLOCK_BYTES ? len - 3 * W : i + NAN_BLOCK_BYTES - 2 * W;
+                    for (; i <= end; i += 2 * W)
+                    {
+                        *reinterpret_cast<Vec *>(out + shift + i) = *reinterpret_cast<const Any *>(in + shift + i);
+                        *reinterpret_cast<Vec *>(out + shift + i + W) = *reinterpret_cast<const Any *>(in + shift + i + W);
+                        marks |= (*reinterpret_cast<const Any *>(in + i) & magnitude) + gap;
+                        marks2 |= (*reinterpret_cast<const Any *>(in + i + W) & magnitude) + gap;
+                    }
+                }
+                else
+                {
+                    /* the end of the array, where the last vector overlaps */
+                    if (left < W) from = len - W;
+                    while (i < len)
+                    {
+                        const size_t at = len - i < W ? len - W : i;
+                        const Vec w = *reinterpret_cast<const Any *>(in + at);
+                        *reinterpret_cast<Any *>(out + at) = w;
+                        marks |= (w & magnitude) + gap;
+                        i += W;
+                    }
+                    i = len;
+                }
+                marks |= marks2;
+                if (__builtin_ia32_ptestz256(Lanes256(marks), Lanes256(Vec{} + sign))) [[likely]] continue;
+
+                /* a NaN: write the block once more, now with a choice per element */
+                for (size_t at = from;; at = i - at < 2 * W ? i - W : at + W)
+                {
+                    const Vec w = *reinterpret_cast<const Any *>(in + at);
+                    const Vec nan = Vec(Signed((w & magnitude) + gap) < 0);
+                    *reinterpret_cast<Any *>(out + at) = (w & ~nan) | ((Vec{} + quiet) & nan);
+                    if (at == i - W) break;
+                }
+            }
+        }
+#endif
+
+        /**
+         * @brief Write the payload of a float array: the elements as the wire has them,
+         *        each NaN as the canonical one (§6.5) and every other value with its
+         *        exact bits.
+         *
+         * @tparam F Element type (`float` or `double`).
+         * @param out Destination, with at least @p len writable bytes.
+         * @param in First byte of the elements.
+         * @param len Their size in bytes, not 0.
+         */
+        template <std::floating_point F>
+        SOFAB_ALWAYS_INLINE inline void writeFloats(uint8_t *out, const uint8_t *in, size_t len) noexcept
+        {
+            if constexpr (std::endian::native != std::endian::little) writeEachFloat<F>(out, in, len);
+            else if (len <= NAN_SCAN_BYTES)
+            {
+                if (copyShortFloats<F>(out, in, len)) [[unlikely]] writeEachFloat<F>(out, in, len);
+            }
+#if defined(SOFAB_AVX2_FLOATS)
+            else if (__builtin_cpu_supports("avx2")) copyFloatsAvx2<F>(out, in, len);
+#endif
+            else copyLongFloats<F>(out, in, len);
         }
 
         /**
@@ -2190,8 +2392,7 @@ namespace sofab
          * @brief Append the payload of a float array, each NaN as the canonical one
          *        (§6.5) and every other element with its exact bits.
          *
-         * Handles the short arrays and leaves the rest to @ref pushFloatRun. Out of
-         * line, so that the header words written in front of it stay cheap to
+         * Out of line, so that the header words written in front of it stay cheap to
          * inline: it stands where a call to `memcpy` would.
          *
          * @tparam F Floating-point element type (`float` or `double`).
@@ -2201,69 +2402,27 @@ namespace sofab
         template <std::floating_point F>
         SOFAB_NOINLINE [[nodiscard]] Error pushFloats(std::span<const F> elems) noexcept
         {
-            if constexpr (std::endian::native == std::endian::little)
-            {
-                const size_t len = elems.size_bytes();
-                if (len <= detail::NAN_SCAN_BYTES && static_cast<size_t>(end_ - cursor_) >= len
-                    && !detail::copyShortFloats<F>(cursor_, reinterpret_cast<const uint8_t *>(elems.data()), len))
-                {
-                    cursor_ += len;
-                    return Error::None;
-                }
-            }
-            return pushFloatRun(elems);
+            const uint8_t *const in = reinterpret_cast<const uint8_t *>(elems.data());
+            const size_t len = elems.size_bytes();
+            if (static_cast<size_t>(end_ - cursor_) < len) [[unlikely]] return pushFloatsCut(elems);
+            detail::writeFloats<F>(cursor_, in, len);
+            cursor_ += len;
+            return Error::None;
         }
 
-        /**
-         * @brief The part of @ref pushFloats that is not worth its fast path: a long
-         *        array, one that holds a NaN, one that crosses a flush, and every
-         *        array on a big-endian host.
-         *
-         * On a little-endian host the wire bytes are the native ones for everything
-         * but a NaN, so whatever is known to hold none is copied as a block. Not
-         * marked cold: that would have GCC optimise its loops for size.
-         */
+        /** @brief @ref pushFloats for an array that does not fit into the rest of the buffer. */
         template <std::floating_point F>
-        SOFAB_NOINLINE [[nodiscard]] Error pushFloatRun(std::span<const F> elems) noexcept
+        SOFAB_COLD_NOINLINE [[nodiscard]] Error pushFloatsCut(std::span<const F> elems) noexcept
         {
-            constexpr bool native = std::endian::native == std::endian::little;
-            const auto clean = [](std::span<const F> run) noexcept {
-                return run.size_bytes() > detail::NAN_SCAN_BYTES
-                    && !detail::holdsNan<F>(reinterpret_cast<const uint8_t *>(run.data()), run.size_bytes());
-            };
-            if (native && clean(elems)) [[likely]]
-                return pushBytes(reinterpret_cast<const uint8_t *>(elems.data()), elems.size_bytes());
-
-            /* Block by block, so a few NaNs do not make a long array slow. */
-            constexpr size_t BLOCK = 8 * detail::NAN_SCAN_BYTES / sizeof(F);
-            while (!elems.empty())
+            uint8_t block[256];
+            const uint8_t *in = reinterpret_cast<const uint8_t *>(elems.data());
+            for (size_t left = elems.size_bytes(); left > 0;)
             {
-                const auto run = elems.first(elems.size() < BLOCK ? elems.size() : BLOCK);
-                elems = elems.subspan(run.size());
-                if (native && clean(run))
-                {
-                    if (Error e = pushBytes(reinterpret_cast<const uint8_t *>(run.data()), run.size_bytes());
-                        e != Error::None) return e;
-                }
-                else if (static_cast<size_t>(end_ - cursor_) >= run.size_bytes()) [[likely]]
-                {
-                    uint8_t *o = cursor_;
-                    for (const F &v : run)
-                    {
-                        detail::storeLittleBits(o, detail::wireBits(detail::floatBits(v)));
-                        o += sizeof(F);
-                    }
-                    cursor_ = o;
-                }
-                else
-                {
-                    for (const F &v : run)
-                    {
-                        uint8_t tmp[sizeof(F)];
-                        detail::storeLittleBits(tmp, detail::wireBits(detail::floatBits(v)));
-                        if (Error e = pushBytes(tmp, sizeof(F)); e != Error::None) return e;
-                    }
-                }
+                const size_t n = left < sizeof block ? left : sizeof block;
+                detail::writeFloats<F>(block, in, n);
+                if (Error e = pushBytes(block, n); e != Error::None) return e;
+                in += n;
+                left -= n;
             }
             return Error::None;
         }
@@ -3275,101 +3434,11 @@ namespace sofab
          */
         static constexpr size_t CARRY_CAP = 3 * detail::VARINT_MAX_BYTES;
 
-        /**
-         * @brief The prefix of one cut item, carried to the next @ref feed.
-         *
-         * This is what replaced the private reassembly accumulator §6.6.2 forbids:
-         * "A payload split across fed chunks has to be joined somewhere. That
-         * somewhere is storage the caller supplied — the codec copies each piece
-         * into it as the piece arrives … A codec **MUST NOT** grow a private
-         * accumulator instead." A fixed array of @ref CARRY_CAP bytes cannot be
-         * grown, and a sender cannot make it larger by sending different bytes,
-         * which is §6.6's whole test.
-         */
-        uint8_t carry_[CARRY_CAP];
-        size_t carryLen_ = 0; /**< Live bytes of @ref carry_. */
-
-        /**
-         * @brief Depth at which the parse is suspended, or -1 when nothing is.
-         *
-         * The decoder resumes rather than re-parses, so a field that straddles a
-         * chunk boundary is never delivered from the beginning again. Three pieces
-         * of fixed-size state describe where it stopped: this depth,
-         * @ref pathId_ / @ref pathSkip_ for the sequences that are open above it,
-         * and @ref pend_ / @ref pendDone_ for the field itself.
-         */
-        int suspendDepth_ = -1;
-        /** @brief Re-descending @ref pathId_ to reach @ref suspendDepth_. */
-        bool replay_ = false;
-        /**
-         * @brief Id of the sequence field entered at each open level (§4.9).
-         *
-         * A nested sequence cannot be resumed by remembering a byte offset: the
-         * handler chain that was descending into it lives on the C++ stack, which
-         * a `feed` returning unwinds. What survives is the **path** — one field id
-         * per open level — and replaying it re-enters exactly the handlers that
-         * were open, because each level's `deserialize` dispatches on the id. At
-         * most @ref MAX_DEPTH ids, sized at construction (§6.6).
-         */
-        sofab::id pathId_[MAX_DEPTH + 1];
-        /** @brief That level was entered by @ref skipPayload, not by a handler. */
-        bool pathSkip_[MAX_DEPTH + 1];
-        /** @brief A field at @ref suspendDepth_ is half-delivered. */
-        bool pend_ = false;
-        /**
-         * @brief That field's header, kept apart from the live @ref type_ /
-         *        @ref fixLen_ / @ref count_.
-         *
-         * The live metadata belongs to whatever field the parser is looking at
-         * *now*, and re-descending @ref pathId_ overwrites it with each sequence
-         * header it replays. The suspended field's own header therefore has to be
-         * kept separately and put back once its level is reached again — it is the
-         * header the read will be continued under, and re-parsing it is exactly
-         * what there are no bytes for.
-         */
-        sofab::id pendId_ = 0;
-        Wire pendType_{};   /**< @copydoc pendId_ */
-        Fix pendFix_{};     /**< @copydoc pendId_ */
-        size_t pendLen_ = 0;   /**< @copydoc pendId_ */
-        size_t pendCount_ = 0; /**< @copydoc pendId_ */
-        /** @brief ...and it was declined, so @ref skipPayload resumes it rather than the handler. */
-        bool pendSkip_ = false;
-        /**
-         * @brief Progress through the pending field: payload bytes already written
-         *        into the caller's destination, or array elements already decoded.
-         */
-        size_t pendDone_ = 0;
-        /** @brief Incremental UTF-8 DFA state for the `string` payload in progress (§6.4.4). */
-        uint32_t utf8State_ = 0;
+        /* Members with the same initial value stand side by side, widest first: the
+         * compiler then sets several with one store, and a stream that lives for one
+         * short message is mostly made of these stores. */
         /** @brief Bytes of the current top-level field consumed in earlier chunks (#26). */
         size_t spanCarry_ = 0;
-        /** @brief Where that field's span continues in the window being parsed (#26). */
-        const uint8_t *spanBase_ = nullptr;
-        /**
-         * @brief Is the parse currently inside a **skipped** sequence subtree
-         *        (§6.2.1, #129)?
-         *
-         * The accruing arm of the field-span cap (@ref beginField) is off while it
-         * is set. A skipped subtree is walked, never materialized, so no receiver
-         * limit governs it — the same reason @ref skipSequence suspends the
-         * element-index bound, and set and restored in the same place, for the
-         * same subtree.
-         */
-        bool spanSkip_ = false;
-        /**
-         * @brief Can the field-span cap provably not fire anywhere in the window
-         *        being parsed (§6.2.1, #26)? Set once per @ref parseWindow.
-         *
-         * Every span the cap measures in one window is at most @ref spanCarry_ plus
-         * the window's length, and every header-declared `need` is at most
-         * @ref CAP_NEED_MAX (the §6.2 ceilings: ARRAY_MAX elements of at most
-         * FIXLEN_MAX bytes). When the stated budget covers both, @ref exceedsBuffer
-         * would answer `false` for every field of the window, so asking it per
-         * field is work with a known answer. This is not an unlimited mode: the
-         * receiver's number is still the only input, and a budget that could be
-         * reached keeps the per-field check exactly as before.
-         */
-        bool capInert_ = false;
         /**
          * @brief Bytes of the current top-level field spent on SKIPPED subtrees
          *        (§6.2.1, #129 one level down).
@@ -3388,38 +3457,23 @@ namespace sofab
          * same reason it is.
          */
         size_t spanSkipped_ = 0;
-
-        /* cursor + current-field metadata, valid during a deliver callback */
+        /**
+         * @brief Progress through the pending field: payload bytes already written
+         *        into the caller's destination, or array elements already decoded.
+         *
+         * It and @ref utf8State_ are zero whenever a field begins: only a field that
+         * is suspended leaves them set, and whoever completes it puts them back.
+         */
+        size_t pendDone_ = 0;
+        size_t skipped_ = 0;           /**< §7.3 type-mismatch skips seen so far (@ref skipped). */
         const uint8_t *p_ = nullptr;   /**< Read cursor. */
         const uint8_t *end_ = nullptr; /**< One past the last readable byte. */
-        Wire type_{};          /**< Wire type of the field being delivered. */
-        Fix fixType_{};        /**< Sub-type of the current fixlen field. */
-        size_t fixLen_ = 0;            /**< Payload length (fixlen) or element size (fixlen array), in bytes. */
-        size_t count_ = 0;             /**< Element count of the current array field. */
-        bool consumed_ = false;        /**< Set once the callback has read the current field's value. */
-        /**
-         * @brief Sticky "this feed was refused" flag, and the **only** one the
-         *        parse loops test.
-         *
-         * Raised by every refusal, whichever of §6.3's three tiers it belongs to:
-         * @ref invalidate raises it alone, @ref exceedLimit and
-         * @ref rejectDestination raise it alongside their own category flag. That
-         * keeps the per-field test in @ref dispatchLevel and @ref parseTopLevel a
-         * single load — the categories are read once, by @ref feed, when the
-         * parse has already stopped.
-         */
-        bool error_ = false;
-        bool limitExceeded_ = false;   /**< Category: a receiver-side limit was crossed (§6.2.1). Implies @ref error_. */
-        /**
-         * @brief Category: a well-formed value did not fit the destination the
-         *        caller handed over (§6.3's third refusal tier, §6.6.3). Implies
-         *        @ref error_.
-         *
-         * Lives for exactly one @ref feed, like @ref error_ and
-         * @ref limitExceeded_, and is latched into @ref terminal_ as
-         * @ref Error::InvalidArgument by the feed that saw it.
-         */
-        bool argError_ = false;
+        /** @brief Where that field's span continues in the window being parsed (#26). */
+        const uint8_t *spanBase_ = nullptr;
+        size_t carryLen_ = 0; /**< Live bytes of @ref carry_. */
+        /** @brief Incremental UTF-8 DFA state for the `string` payload in progress (§6.4.4). */
+        uint32_t utf8State_ = 0;
+        int seqDepth_ = 0;             /**< Current nested-sequence depth during dispatch (§4.9 @ref MAX_DEPTH). */
         /**
          * @brief The stream's latched terminal verdict, or @ref Error::None while
          *        the stream is still usable (§5.2, §6.3).
@@ -3439,9 +3493,63 @@ namespace sofab
          * the divergence §7.2 item 4 forbids.
          */
         Error terminal_ = Error::None;
-        int seqDepth_ = 0;             /**< Current nested-sequence depth during dispatch (§4.9 @ref MAX_DEPTH). */
-        size_t skipped_ = 0;           /**< §7.3 type-mismatch skips seen so far (@ref skipped). */
+        /**
+         * @brief Sticky "this feed was refused" flag, and the **only** one the
+         *        parse loops test.
+         *
+         * Raised by every refusal, whichever of §6.3's three tiers it belongs to:
+         * @ref invalidate raises it alone, @ref exceedLimit and
+         * @ref rejectDestination raise it alongside their own category flag. That
+         * keeps the per-field test in @ref dispatchLevel and @ref parseTopLevel a
+         * single load — the categories are read once, by @ref feed, when the
+         * parse has already stopped.
+         */
+        bool error_ = false;
         bool incomplete_ = false;      /**< The field being delivered needs more bytes (§7 INCOMPLETE, not malformed). */
+        bool consumed_ = false;        /**< Set once the callback has read the current field's value. */
+        bool limitExceeded_ = false;   /**< Category: a receiver-side limit was crossed (§6.2.1). Implies @ref error_. */
+        /**
+         * @brief Category: a well-formed value did not fit the destination the
+         *        caller handed over (§6.3's third refusal tier, §6.6.3). Implies
+         *        @ref error_.
+         *
+         * Lives for exactly one @ref feed, like @ref error_ and
+         * @ref limitExceeded_, and is latched into @ref terminal_ as
+         * @ref Error::InvalidArgument by the feed that saw it.
+         */
+        bool argError_ = false;
+        /**
+         * @brief Can the field-span cap provably not fire anywhere in the window
+         *        being parsed (§6.2.1, #26)? Set once per @ref parseWindow.
+         *
+         * Every span the cap measures in one window is at most @ref spanCarry_ plus
+         * the window's length, and every header-declared `need` is at most
+         * @ref CAP_NEED_MAX (the §6.2 ceilings: ARRAY_MAX elements of at most
+         * FIXLEN_MAX bytes). When the stated budget covers both, @ref exceedsBuffer
+         * would answer `false` for every field of the window, so asking it per
+         * field is work with a known answer. This is not an unlimited mode: the
+         * receiver's number is still the only input, and a budget that could be
+         * reached keeps the per-field check exactly as before.
+         */
+        bool capInert_ = false;
+        /**
+         * @brief Is the parse currently inside a **skipped** sequence subtree
+         *        (§6.2.1, #129)?
+         *
+         * The accruing arm of the field-span cap (@ref beginField) is off while it
+         * is set. A skipped subtree is walked, never materialized, so no receiver
+         * limit governs it — the same reason @ref skipSequence suspends the
+         * element-index bound, and set and restored in the same place, for the
+         * same subtree.
+         */
+        bool spanSkip_ = false;
+        /** @brief Re-descending @ref pathId_ to reach @ref suspendDepth_. */
+        bool replay_ = false;
+        /** @brief A field at @ref suspendDepth_ is half-delivered. */
+        bool pend_ = false;
+        /** @brief ...and it was declined, so @ref skipPayload resumes it rather than the handler. */
+        bool pendSkip_ = false;
+
         /**
          * @brief The tightest armed element-index bound of the wrapper sequence
          *        being read (§5.1); -1 = none.
@@ -3457,8 +3565,65 @@ namespace sofab
         long elemDest_ = -1;   /**< The destination container's own capacity: `InvalidArgument` (§6.6.3). */
         int elemWire_ = -1;            /**< §7.3 wire type its elements must carry (a @ref Wire as int); -1 = the collector decides the bound itself. */
         int elemFix_ = -1;             /**< §7.3 fixlen subtype for that element type (a @ref Fix as int); -1 = the element type has none. */
-        sofab::id fieldId_ = 0;        /**< Id of the field being delivered. */
+        /**
+         * @brief Depth at which the parse is suspended, or -1 when nothing is.
+         *
+         * The decoder resumes rather than re-parses, so a field that straddles a
+         * chunk boundary is never delivered from the beginning again. Three pieces
+         * of fixed-size state describe where it stopped: this depth,
+         * @ref pathId_ / @ref pathSkip_ for the sequences that are open above it,
+         * and @ref pend_ / @ref pendDone_ for the field itself.
+         */
+        int suspendDepth_ = -1;
 
+        /* Not initialised, because each is written before it is read: first the
+         * current field, valid during a deliver callback, then the suspended one. */
+        size_t fixLen_;            /**< Payload length (fixlen) or element size (fixlen array), in bytes. */
+        size_t count_;             /**< Element count of the current array field. */
+        sofab::id fieldId_;        /**< Id of the field being delivered. */
+        Wire type_;          /**< Wire type of the field being delivered. */
+        Fix fixType_;        /**< Sub-type of the current fixlen field. */
+        size_t pendLen_;   /**< @copydoc pendId_ */
+        size_t pendCount_; /**< @copydoc pendId_ */
+        /**
+         * @brief That field's header, kept apart from the live @ref type_ /
+         *        @ref fixLen_ / @ref count_.
+         *
+         * The live metadata belongs to whatever field the parser is looking at
+         * *now*, and re-descending @ref pathId_ overwrites it with each sequence
+         * header it replays. The suspended field's own header therefore has to be
+         * kept separately and put back once its level is reached again — it is the
+         * header the read will be continued under, and re-parsing it is exactly
+         * what there are no bytes for.
+         */
+        sofab::id pendId_;
+        Wire pendType_;   /**< @copydoc pendId_ */
+        Fix pendFix_;     /**< @copydoc pendId_ */
+        /**
+         * @brief Id of the sequence field entered at each open level (§4.9).
+         *
+         * A nested sequence cannot be resumed by remembering a byte offset: the
+         * handler chain that was descending into it lives on the C++ stack, which
+         * a `feed` returning unwinds. What survives is the **path** — one field id
+         * per open level — and replaying it re-enters exactly the handlers that
+         * were open, because each level's `deserialize` dispatches on the id. At
+         * most @ref MAX_DEPTH ids, sized at construction (§6.6).
+         */
+        sofab::id pathId_[MAX_DEPTH + 1];
+        /** @brief That level was entered by @ref skipPayload, not by a handler. */
+        bool pathSkip_[MAX_DEPTH + 1];
+        /**
+         * @brief The prefix of one cut item, carried to the next @ref feed.
+         *
+         * This is what replaced the private reassembly accumulator §6.6.2 forbids:
+         * "A payload split across fed chunks has to be joined somewhere. That
+         * somewhere is storage the caller supplied — the codec copies each piece
+         * into it as the piece arrives … A codec **MUST NOT** grow a private
+         * accumulator instead." A fixed array of @ref CARRY_CAP bytes cannot be
+         * grown, and a sender cannot make it larger by sending different bytes,
+         * which is §6.6's whole test.
+         */
+        uint8_t carry_[CARRY_CAP];
         /**
          * @brief The receiver's byte budget for one top-level field
          *        (@ref Limits::max_buffered_field), as this decode was told it.
@@ -3469,7 +3634,25 @@ namespace sofab
          */
         size_t maxBufferedField_;
 
-        std::function<void(sofab::id, size_t, size_t)> topCallback_; /**< Delivers each top-level field. */
+        /**
+         * @brief Delivers each top-level field, unless a derived class set
+         *        @ref deliver_.
+         */
+        std::function<void(sofab::id, size_t, size_t)> topCallback_;
+
+        /** @brief How a stream hands one top-level field to its owner. */
+        using Deliver = void (*)(IStreamImpl &, sofab::id, size_t, size_t);
+
+        /**
+         * @brief The top-level delivery that @ref feed uses: a plain function, which
+         *        costs less per stream and per field than a `std::function`.
+         *
+         * It gets the stream passed in rather than captured, so it stays right when
+         * the stream is moved.
+         */
+        Deliver deliver_ = [](IStreamImpl &is, sofab::id id, size_t size, size_t count) {
+            is.topCallback_(id, size, count);
+        };
 
         /**
          * @brief Construct with the receiver's @ref Limits; a derived class installs
@@ -3482,6 +3665,11 @@ namespace sofab
          */
         explicit IStreamImpl(Limits limits) noexcept
             : maxBufferedField_(limits.max_buffered_field)
+        {}
+
+        /** @brief As above, for a derived class that brings its own @ref deliver_. */
+        IStreamImpl(Limits limits, Deliver deliver) noexcept
+            : maxBufferedField_(limits.max_buffered_field), deliver_(deliver)
         {}
 
         /**
@@ -3687,15 +3875,11 @@ namespace sofab
          */
         static bool fixlenWordValid(uint64_t word) noexcept
         {
-            uint64_t len = word >> 3;
-            switch (static_cast<Fix>(word & 0x7))
-            {
-                case Fix::Fp32:   return len == 4;
-                case Fix::Fp64:   return len == 8;
-                case Fix::String:
-                case Fix::Blob:   return len <= FIXLEN_MAX;
-                default:                  return false; /* reserved subtype (§4.6) */
-            }
+            constexpr uint64_t fp32 = (4u << 3) | static_cast<uint64_t>(Fix::Fp32);
+            constexpr uint64_t fp64 = (8u << 3) | static_cast<uint64_t>(Fix::Fp64);
+            if (word == fp32 || word == fp64) return true;
+            const Fix ft = static_cast<Fix>(word & 0x7);
+            return (ft == Fix::String || ft == Fix::Blob) && (word >> 3) <= FIXLEN_MAX;
         }
 
         /**
@@ -4092,12 +4276,12 @@ namespace sofab
              * not declare (#129). */
             if (!capInert_ && spanBase_ && !spanSkip_ && exceedsBuffer(spannedLive(), 0))
             { exceedLimit(); return Field::Stop; }
-            const uint8_t *const fieldStart = p_;
-            if (!parseFieldTag())
+            const uint8_t *p = p_;
+            if (!parseFieldTag(p))
             {
-                /* A cut header is backed up whole: it is at most three varints,
-                 * which is what @ref CARRY_CAP is sized for. */
-                if (incomplete_) { p_ = fieldStart; suspendAtBoundary(); }
+                /* A cut header stays unread as a whole: it is at most three
+                 * varints, which is what @ref CARRY_CAP is sized for. */
+                if (incomplete_) suspendAtBoundary();
                 return Field::Stop;
             }
             const sofab::id fieldId = fieldId_;
@@ -4136,6 +4320,7 @@ namespace sofab
             if (type_ == Wire::SequenceEnd)
             {
                 if (!stopAtEnd) error_ = true; /* §7: a dangling end */
+                p_ = p;
                 return Field::Stop;
             }
 
@@ -4144,11 +4329,12 @@ namespace sofab
              * out here, and the copy silently lost the §6.2 count ceiling on
              * a nested fixlen array until #103 put it back; a second copy of
              * a validating parser is a hole waiting to reopen. */
-            if (!parseFieldMeta())
+            if (!parseFieldMeta(p))
             {
-                if (incomplete_) { p_ = fieldStart; suspendAtBoundary(); }
+                if (incomplete_) suspendAtBoundary();
                 return Field::Stop;
             }
+            p_ = p;
 
             /* the fixlen word is in: §7.3 first, then the §5.1/§7 bound. */
             if (boundPending)
@@ -4160,11 +4346,9 @@ namespace sofab
 
             /* From here the field's metadata is settled, so a chunk boundary
              * inside it no longer costs a rewind: it suspends. The progress
-             * counters start at zero for a field nothing has delivered yet;
-             * @ref pend_ / @ref pendSkip_ need no reset, since every suspension
-             * writes them (@ref suspendHere, @ref suspendAtBoundary). */
-            pendDone_ = 0;
-            utf8State_ = 0;
+             * counters are zero for a field nothing has delivered yet (@ref
+             * pendDone_); @ref pend_ / @ref pendSkip_ need no reset, since every
+             * suspension writes them (@ref suspendHere, @ref suspendAtBoundary). */
             consumed_ = false;
             return skipElem ? Field::SkipElem : Field::Ready;
         }
@@ -4230,8 +4414,14 @@ namespace sofab
             }
         }
 
-        /** @brief Take the @ref Entry::Descend or @ref Entry::Resume path. */
-        bool reenterLevel(FieldCb cb, Entry entry) noexcept
+        /**
+         * @brief Take the @ref Entry::Descend or @ref Entry::Resume path.
+         *
+         * Out of line: only a message fed in chunks gets here. Inlined into the
+         * caller of @ref feed it also makes GCC 16 warn about reads past a short
+         * constant buffer, which the length checks rule out at run time.
+         */
+        SOFAB_NOINLINE bool reenterLevel(FieldCb cb, Entry entry) noexcept
         {
             if (entry == Entry::Descend) return descendResume(cb);
             restorePending();
@@ -4332,6 +4522,7 @@ namespace sofab
             pend_ = false;
             pendSkip_ = false;
             pendDone_ = 0;
+            utf8State_ = 0; /* a handler may give up a string it has begun */
             return true;
         }
 
@@ -4579,71 +4770,8 @@ namespace sofab
          */
         Result feed(const uint8_t *buffer, size_t buflen) noexcept
         {
-            /* §5.2/§6.3: INVALID, LimitExceeded and InvalidArgument are TERMINAL.
-             * Once the stream has returned one, no later chunk can change it — the
-             * bytes were malformed regardless of what follows, or the receiver's
-             * policy already refused them. */
-            if (terminal_ != Error::None) [[unlikely]] return Result{terminal_, skipped_};
-
-            /* §5.2.4: an empty feed is the end-of-input probe, and the verdict is
-             * read off the decoder's own state. It is also the empty message
-             * (MESSAGE_SPEC §2), which is COMPLETE for every schema. */
-            if (buflen == 0)
-                return Result{atBoundary() ? Error::None : Error::Incomplete, skipped_};
-
-            error_ = false;
-            limitExceeded_ = false;
-            argError_ = false;
-
-            const uint8_t *cur = buffer;
-            size_t left = buflen;
-
-            if (carryLen_) [[unlikely]]
-            {
-                /* An item was cut in half by the previous chunk boundary. Stitch it
-                 * back together in a window of @ref CARRY_CAP bytes on the stack —
-                 * never the whole chunk — and parse out of that; whatever of this
-                 * chunk the window did not need is then parsed in place, with no
-                 * copy at all. At most @ref CARRY_CAP bytes are ever copied,
-                 * whatever the caller's chunk size, which is the property §6.6
-                 * protects: "can a sender make this allocation bigger by sending
-                 * different bytes?" — no. */
-                uint8_t stitch[CARRY_CAP];
-                const size_t held = carryLen_;
-                const size_t take = std::min(CARRY_CAP - held, left);
-                std::memcpy(stitch, carry_, held);
-                std::memcpy(stitch + held, cur, take);
-                const size_t window = held + take;
-                carryLen_ = 0;
-                const size_t used = parseWindow(stitch, window);
-                if (error_) return latchTerminal();
-                if (used < held)
-                {
-                    /* Still short of a complete item, so the parse consumed nothing
-                     * — the carry holds exactly one item's prefix — and the chunk
-                     * went in whole. */
-                    if (take < left) { error_ = true; return latchTerminal(); }
-                    std::memcpy(carry_, stitch + used, window - used);
-                    carryLen_ = window - used;
-                    return Result{Error::Incomplete, skipped_};
-                }
-                cur += used - held;
-                left -= used - held;
-                if (left == 0)
-                {
-                    stash(stitch + used, window - used);
-                    return Result{incomplete_ || carryLen_ ? Error::Incomplete : Error::None,
-                                  skipped_};
-                }
-                /* Anything the window left unconsumed is still ahead of `cur` in the
-                 * caller's own chunk, so the parse below simply reaches it again. */
-            }
-
-            const size_t used = parseWindow(cur, left);
-            if (error_) return latchTerminal();
-            stash(cur + used, left - used);
-            if (error_) return latchTerminal();
-            return Result{incomplete_ || carryLen_ ? Error::Incomplete : Error::None, skipped_};
+            return feedWith([this](sofab::id id, size_t size, size_t count) { deliver_(*this, id, size, count); },
+                            buffer, buflen);
         }
 
         /**
@@ -4882,168 +5010,353 @@ namespace sofab
         }
 
         /**
-         * @brief Parse one window of bytes, resuming whatever the last one left
-         *        open, and report how much of it was consumed.
+         * @brief The body of @ref feed, with the top-level delivery passed in, so
+         *        a derived class that knows its message can have it inlined.
          *
+         * @param cb Called with (id, size, count) for each top-level field.
+         * @param buffer Bytes to decode.
+         * @param buflen Number of bytes in @p buffer.
+         */
+        template <typename Cb>
+        SOFAB_ALWAYS_INLINE inline Result feedWith(Cb cb, const uint8_t *buffer, size_t buflen) noexcept
+        {
+            /* §5.2/§6.3: INVALID, LimitExceeded and InvalidArgument are TERMINAL.
+             * Once the stream has returned one, no later chunk can change it — the
+             * bytes were malformed regardless of what follows, or the receiver's
+             * policy already refused them. */
+            if (terminal_ != Error::None) [[unlikely]] return Result{terminal_, skipped_};
+
+            /* §5.2.4: an empty feed is the end-of-input probe, and the verdict is
+             * read off the decoder's own state. It is also the empty message
+             * (MESSAGE_SPEC §2), which is COMPLETE for every schema. */
+            if (buflen == 0)
+                return Result{atBoundary() ? Error::None : Error::Incomplete, skipped_};
+
+            error_ = false;
+            limitExceeded_ = false;
+            argError_ = false;
+
+            if (carryLen_) [[unlikely]]
+            {
+                const size_t taken = feedCarry(wrapCb(cb), buffer, buflen);
+                if (error_) return latchTerminal();
+                buffer += taken;
+                buflen -= taken;
+                if (buflen == 0)
+                    return Result{incomplete_ || carryLen_ ? Error::Incomplete : Error::None, skipped_};
+                /* Anything the window left unconsumed is still ahead of `buffer` in
+                 * the caller's own chunk, so the parse below simply reaches it
+                 * again. */
+            }
+
+            if (parseWindow(cb, buffer, buflen)) [[likely]] return Result{Error::None, skipped_};
+            return feedCut(buffer, buflen);
+        }
+
+        /** @brief The end of @ref feed when the window stopped inside a field, or on an error. */
+        SOFAB_NOINLINE Result feedCut(const uint8_t *buffer, size_t buflen) noexcept
+        {
+            if (!error_)
+            {
+                const size_t used = static_cast<size_t>(p_ - buffer);
+                stash(buffer + used, buflen - used);
+            }
+            if (error_) return latchTerminal();
+            return Result{incomplete_ || carryLen_ ? Error::Incomplete : Error::None, skipped_};
+        }
+
+        /**
+         * @brief Finish the item that the previous chunk boundary cut in half.
+         *
+         * Stitches it back together in a window of @ref CARRY_CAP bytes on the
+         * stack — never the whole chunk — and parses out of that; whatever of this
+         * chunk the window did not need is then parsed in place by the caller, with
+         * no copy at all. At most @ref CARRY_CAP bytes are ever copied, whatever the
+         * caller's chunk size, which is the property §6.6 protects: "can a sender
+         * make this allocation bigger by sending different bytes?" — no.
+         *
+         * @return Bytes of the chunk that are done with. When that is all of them,
+         *         an item that is still cut is back in @ref carry_.
+         */
+        SOFAB_NOINLINE size_t feedCarry(FieldCb cb, const uint8_t *chunk, size_t len) noexcept
+        {
+            uint8_t stitch[CARRY_CAP];
+            const size_t held = carryLen_;
+            const size_t take = std::min(CARRY_CAP - held, len);
+            std::memcpy(stitch, carry_, held);
+            std::memcpy(stitch + held, chunk, take);
+            const size_t window = held + take;
+            carryLen_ = 0;
+            (void)parseWindow(cb, stitch, window);
+            const size_t used = static_cast<size_t>(p_ - stitch);
+            if (error_) return len;
+            if (used < held)
+            {
+                /* Still short of a complete item, so the parse consumed nothing
+                 * — the carry holds exactly one item's prefix — and the chunk
+                 * went in whole. */
+                if (take < len) { error_ = true; return len; }
+                std::memcpy(carry_, stitch + used, window - used);
+                carryLen_ = window - used;
+                return len;
+            }
+            return used - held;
+        }
+
+        /**
+         * @brief Parse one window of bytes, resuming whatever the last one left
+         *        open.
+         *
+         * @param cb Delivers each top-level field.
          * @param p Window start.
          * @param n Window length.
-         * @return Bytes consumed. Whatever follows is a cut item, at most
+         * @return `true` when the window ends exactly between two top-level fields.
+         *         On `false` it was refused (@ref error_), or @ref p_ says how much of
+         *         it was consumed: whatever follows is a cut item, at most
          *         @ref CARRY_CAP bytes of it.
          */
-        size_t parseWindow(const uint8_t *p, size_t n) noexcept
+        template <typename Cb>
+        SOFAB_ALWAYS_INLINE inline bool parseWindow(Cb &cb, const uint8_t *p, size_t n) noexcept
         {
             p_ = p;
             end_ = p + n;
             incomplete_ = false;
             replay_ = suspendDepth_ >= 0;
-            spanBase_ = p_;
+            spanBase_ = p;
             capInert_ = capCannotFire(n);
-            parseTopLevel();
-            if (incomplete_) spanCarry_ += static_cast<size_t>(p_ - spanBase_);
+
+            bool whole = true;
+            const Entry entry = levelEntry();
+            if (entry != Entry::Fresh) [[unlikely]]
+                whole = reenterLevel(wrapCb(cb), entry);
+            if (whole) whole = capInert_ ? parseTopLevel<true>(cb) : parseCapped(wrapCb(cb));
+            if (!whole && incomplete_) spanCarry_ += static_cast<size_t>(p_ - spanBase_);
             replay_ = false;
-            return static_cast<size_t>(p_ - p);
+            return whole;
         }
+
+        /** @brief @ref parseTopLevel under a field-span cap that may fire. */
+        SOFAB_NOINLINE bool parseCapped(FieldCb cb) noexcept { return parseTopLevel<false>(cb); }
 
         /**
          * @brief Deliver every complete top-level field in the current window,
          *        leaving @ref p_ at the first byte not consumed.
          *
-         * The same shape as @ref dispatchLevel, and for the same reasons: a level
-         * the previous window left open is **re-entered** rather than re-parsed,
+         * The same shape as @ref dispatchLevel. A level the previous window left open
+         * has been **re-entered** rather than re-parsed by the time this runs,
          * either by descending @ref pathId_ to the suspended level or — when this
          * level is it — by continuing the field @ref pendDone_ describes.
+         *
+         * @tparam Inert The field-span cap cannot fire (@ref capInert_).
+         * @return `true` when every byte was consumed.
          */
-        void parseTopLevel() noexcept
+        template <bool Inert, typename Cb>
+        SOFAB_ALWAYS_INLINE inline bool parseTopLevel(Cb &cb) noexcept
         {
-            sofab::id fieldId = 0;
-            bool declined = false;
-
-            const Entry entry = levelEntry();
-            if (entry != Entry::Fresh) [[unlikely]]
-            {
-                if (!reenterLevel(wrapCb(topCallback_), entry)) return;
-            }
-
             const uint8_t *const end = end_;
-            while (p_ < end)
+            const uint8_t *fieldStart;
+            while ((fieldStart = p_) < end)
             {
                 /* Header-first: parse the field's header and metadata, then deliver
                  * immediately. The callback's typed read decides the tag (§7.3), the
                  * schema bound (§7.1/§5.2) and finally whether the payload is here —
                  * in that order, so a bound rejection wins over a truncation without
                  * anyone having to know the schema up front. */
-                const uint8_t *fieldStart = p_;
-                spanCarry_ = 0;
-                spanBase_ = p_;
+                if constexpr (!Inert) beginSpan(fieldStart);
                 spanSkipped_ = 0;
-                incomplete_ = false;
-                declined = false;
-                if (!parseFieldHeader())
+                consumed_ = false;
+                if (!parseFieldHeader()) [[unlikely]]
                 {
-                    /* error_ or incomplete_ set. A cut header is backed up whole:
-                     * it is at most three varints, which is what @ref CARRY_CAP is
-                     * sized for. */
-                    if (incomplete_) { p_ = fieldStart; suspendAtBoundary(); }
-                    return;
+                    /* error_ or incomplete_ set. A cut header stays unread as a
+                     * whole: it is at most three varints, which is what
+                     * @ref CARRY_CAP is sized for. */
+                    if (incomplete_) { beginSpan(fieldStart); suspendAtBoundary(); }
+                    return false;
                 }
-                fieldId = fieldId_;
-                pendDone_ = 0;
-                utf8State_ = 0;
-                if (!capInert_ && exceedsBufferAtHeader()) [[unlikely]]
+                if constexpr (!Inert)
                 {
-                    /* §6.2.1/§6.3: a receiver-side cap "MUST NOT be applied to a
-                     * field the schema already bounds" — there the schema governs
-                     * and an over-bound claim is INVALID, which is why §6.3 says
-                     * LimitExceeded is "never raised for a field the schema bounds"
-                     * (#86) — and, by the same section's closing rule, it MUST NOT
-                     * be applied to a field the handler SKIPS: "a field the handler
-                     * skips allocates nothing — it is walked, not materialized", so
-                     * "a decode that steps over an over-cap field it was never going
-                     * to read stays COMPLETE" (#129).
-                     *
-                     * Both facts are the callback's, not this codec's: only it knows
-                     * the declared maxlen/count, and only it knows whether this id
-                     * and this wire type are a field it reads at all. So the field is
-                     * offered to it first with its payload WITHHELD: end_ sits at the
-                     * payload's first byte, so a typed read still settles the tag
-                     * (§7.3) and the bound (§7.1) — both decided before a byte is
-                     * copied — and then reports INCOMPLETE instead of materialising
-                     * anything. Nothing is copied and nothing is allocated; the only
-                     * verdict that can come out of it is the INVALID the same bytes
-                     * get on an uncapped stream.
-                     *
-                     * What the offer answers, then, is which of three the field is:
-                     * refused by the schema (return the INVALID), read (the cap is
-                     * this field's and fires), or declined (walk it, and the cap
-                     * never applied). */
-                    if (schemaBoundsHeader(type_))
+                    if (exceedsBufferAtHeader()) [[unlikely]]
                     {
-                        consumed_ = false;
-                        const uint8_t *const withheld = p_;
-                        const uint8_t *held = end_;
-                        end_ = p_;
-                        topCallback_(fieldId_, fixLen_, count_);
-                        end_ = held;
-                        /* The one question a withheld offer exists to answer: did the
-                         * callback ENGAGE with this field? A typed read against the
-                         * withheld payload reaches no bytes and reports INCOMPLETE
-                         * (or refuses the destination, or consumes an empty
-                         * payload); a callback that declines — an id it does not
-                         * declare, or a §7.3 wire-type contradiction, which
-                         * `tagMatches` answers before anything else — touches none
-                         * of the three. That is the same test the ordinary delivery
-                         * below makes, on the same two flags, so a field cannot be
-                         * "skipped" on one path and "read" on the other. */
-                        const bool engaged = incomplete_ || consumed_ || error_;
-                        incomplete_ = false;
-                        pendDone_ = 0;
-                        /* The schema bound spoke first — and so does a receiver cap
-                         * the callback applied itself. An ARGUMENT refusal does not:
-                         * §6.3 puts the configured cap ahead of the caller's
-                         * destination, and the cap enforced below is one. */
-                        if (error_ && !argError_) return;
-                        error_ = false;
-                        argError_ = false;
-                        if (!engaged)
-                        {
-                            /* Walked, not materialized. The cap is not consulted
-                             * again on the way through — neither here nor on a
-                             * resume, where `deliverPending` re-enters the skip
-                             * directly — so a field that spans more than the cap is
-                             * stepped over at any chunk size, exactly as it is on an
-                             * uncapped stream. */
-                            p_ = withheld;
-                            declined = true;
-                            skipPayload();
-                            if (error_) return;
-                            if (incomplete_) { suspendHere(fieldId, declined); return; }
-                            continue;
-                        }
+                        if (!skipOverCap(cb, fieldId_)) return false;
+                        continue;
                     }
-                    exceedLimit();
-                    return;
                 }
 
-                consumed_ = false;
-                const uint8_t *payload = p_;
-                topCallback_(fieldId_, fixLen_, count_);
-                if (error_) return;
-                if (!incomplete_ && !consumed_)
+                cb(fieldId_, fixLen_, count_);
+                if (error_ || incomplete_ || !consumed_) [[unlikely]]
                 {
-                    declined = true;
-                    p_ = payload;
-                    skipPayload();
-                    if (error_) return;
-                }
-                /* Not enough bytes yet: the field keeps its place. What it has
-                 * already delivered stays delivered — @ref pendDone_ says how much —
-                 * so nothing is re-read and nothing is buffered (§6.6.2). */
-                if (incomplete_)
-                {
-                    suspendHere(fieldId, declined);
-                    return;
+                    if (!settleTopLevel(fieldStart)) return false;
                 }
             }
+            return true;
+        }
+
+        /**
+         * @brief Finish a top-level field that its callback did not read to the end:
+         *        skip it if it was declined, suspend it if its bytes ran out.
+         *
+         * @param fieldStart The field's first byte. The header is parsed again from
+         *        there, since a nested message has overwritten the current field; the
+         *        loop then keeps nothing for a case that is rare.
+         * @return `true` when the field was skipped and the parse goes on.
+         */
+        SOFAB_NOINLINE bool settleTopLevel(const uint8_t *fieldStart) noexcept
+        {
+            if (error_) return false;
+            const bool declined = !incomplete_;
+            if (declined)
+            {
+                p_ = fieldStart;
+                (void)parseFieldHeader();
+                skipPayload();
+                if (error_) return false;
+                if (!incomplete_) return true;
+            }
+            /* Not enough bytes yet: the field keeps its place. What it has
+             * already delivered stays delivered — @ref pendDone_ says how much —
+             * so nothing is re-read and nothing is buffered (§6.6.2). */
+            uint64_t header = 0;
+            const uint8_t *p = fieldStart;
+            (void)readHeaderWord(p, header);
+            beginSpan(fieldStart);
+            suspendHere(static_cast<sofab::id>(header >> 3), declined);
+            return false;
+        }
+
+        /**
+         * @brief Start measuring a top-level field for the field-span cap.
+         *
+         * While the cap cannot fire (@ref capInert_) nobody reads the two members,
+         * so they are set only when a field is cut and goes on in a later window.
+         */
+        void beginSpan(const uint8_t *fieldStart) noexcept
+        {
+            spanCarry_ = 0;
+            spanBase_ = fieldStart;
+        }
+
+        /**
+         * @brief Settle a top-level field whose header claims more than the
+         *        field-span cap allows (@ref exceedsBufferAtHeader).
+         *
+         * §6.2.1/§6.3: a receiver-side cap "MUST NOT be applied to a
+         * field the schema already bounds" — there the schema governs
+         * and an over-bound claim is INVALID, which is why §6.3 says
+         * LimitExceeded is "never raised for a field the schema bounds"
+         * (#86) — and, by the same section's closing rule, it MUST NOT
+         * be applied to a field the handler SKIPS: "a field the handler
+         * skips allocates nothing — it is walked, not materialized", so
+         * "a decode that steps over an over-cap field it was never going
+         * to read stays COMPLETE" (#129).
+         *
+         * Both facts are the callback's, not this codec's: only it knows
+         * the declared maxlen/count, and only it knows whether this id
+         * and this wire type are a field it reads at all. So the field is
+         * offered to it first with its payload WITHHELD: end_ sits at the
+         * payload's first byte, so a typed read still settles the tag
+         * (§7.3) and the bound (§7.1) — both decided before a byte is
+         * copied — and then reports INCOMPLETE instead of materialising
+         * anything. Nothing is copied and nothing is allocated; the only
+         * verdict that can come out of it is the INVALID the same bytes
+         * get on an uncapped stream.
+         *
+         * What the offer answers, then, is which of three the field is:
+         * refused by the schema (return the INVALID), read (the cap is
+         * this field's and fires), or declined (walk it, and the cap
+         * never applied).
+         *
+         * @return `true` when the field was declined and stepped over, so the
+         *         parse goes on; `false` when it ends here, with the reason set.
+         */
+        SOFAB_NOINLINE bool skipOverCap(FieldCb cb, sofab::id fieldId) noexcept
+        {
+            if (schemaBoundsHeader(type_))
+            {
+                consumed_ = false;
+                const uint8_t *const withheld = p_;
+                const uint8_t *held = end_;
+                end_ = p_;
+                cb(fieldId, fixLen_, count_);
+                end_ = held;
+                /* The one question a withheld offer exists to answer: did the
+                 * callback ENGAGE with this field? A typed read against the
+                 * withheld payload reaches no bytes and reports INCOMPLETE
+                 * (or refuses the destination, or consumes an empty
+                 * payload); a callback that declines — an id it does not
+                 * declare, or a §7.3 wire-type contradiction, which
+                 * `tagMatches` answers before anything else — touches none
+                 * of the three. That is the same test the ordinary delivery
+                 * makes, on the same two flags, so a field cannot be
+                 * "skipped" on one path and "read" on the other. */
+                const bool engaged = incomplete_ || consumed_ || error_;
+                incomplete_ = false;
+                pendDone_ = 0;
+                /* The schema bound spoke first — and so does a receiver cap
+                 * the callback applied itself. An ARGUMENT refusal does not:
+                 * §6.3 puts the configured cap ahead of the caller's
+                 * destination, and the cap enforced below is one. */
+                if (error_ && !argError_) return false;
+                error_ = false;
+                argError_ = false;
+                if (!engaged)
+                {
+                    /* Walked, not materialized. The cap is not consulted
+                     * again on the way through — neither here nor on a
+                     * resume, where `deliverPending` re-enters the skip
+                     * directly — so a field that spans more than the cap is
+                     * stepped over at any chunk size, exactly as it is on an
+                     * uncapped stream. */
+                    p_ = withheld;
+                    skipPayload();
+                    if (error_) return false;
+                    if (incomplete_) { suspendHere(fieldId, true); return false; }
+                    return true;
+                }
+            }
+            exceedLimit();
+            return false;
+        }
+
+        /** @brief A decoded varint and the position behind it; no position if it could not be read. */
+        struct Word
+        {
+            const uint8_t *next;
+            uint64_t value;
+        };
+
+        /** @brief @ref readHeaderWord for a varint of more than one byte, or one that is cut. */
+        SOFAB_NOINLINE Word longHeaderWord(const uint8_t *p) noexcept
+        {
+            Word w{nullptr, 0};
+            bool ovf = false;
+            if (getVarint(p, end_, w.value, &ovf)) w.next = p;
+            else (ovf ? error_ : incomplete_) = true;
+            return w;
+        }
+
+        /**
+         * @brief Read one word of a field header.
+         *
+         * Most are a single byte. The others go through a call, which keeps the
+         * parse loop small enough to be inlined as a whole.
+         *
+         * @param p Read cursor, moved past the word.
+         * @param out The word.
+         * @return `false` with @ref error_ set for a varint of more than 64 bits, or
+         *         with @ref incomplete_ set for one that is cut.
+         */
+        SOFAB_ALWAYS_INLINE inline bool readHeaderWord(const uint8_t *&p, uint64_t &out) noexcept
+        {
+            if (p < end_ && *p < 0x80) [[likely]]
+            {
+                out = *p++;
+                return true;
+            }
+            const Word w = longHeaderWord(p);
+            if (!w.next) [[unlikely]] return false;
+            p = w.next;
+            out = w.value;
+            return true;
         }
 
         /**
@@ -5055,19 +5368,15 @@ namespace sofab
          * @ref ID_MAX ceiling (§6.2) cannot be present in one and missing from
          * the other.
          *
+         * @param p Read cursor, moved past the word.
          * @return `true` when a whole header word was read and its id is legal.
          *         On `false` either @ref error_ (a > 64-bit varint, or an id past
          *         @ref ID_MAX) or @ref incomplete_ (the word is cut short) is set.
          */
-        SOFAB_ALWAYS_INLINE inline bool parseFieldTag() noexcept
+        SOFAB_ALWAYS_INLINE inline bool parseFieldTag(const uint8_t *&p) noexcept
         {
             uint64_t header;
-            bool ovf = false;
-            if (!getVarint(p_, end_, header, &ovf))
-            {
-                (ovf ? error_ : incomplete_) = true;
-                return false;
-            }
+            if (!readHeaderWord(p, header)) return false;
             if ((header >> 3) > ID_MAX) /* §6.2/§7 */
             {
                 error_ = true;
@@ -5089,42 +5398,36 @@ namespace sofab
          * nested path lost the @ref ARRAY_MAX check on a fixlen array until #103.
          * A varint or sequence header states no metadata, so it falls through.
          *
+         * @param p Read cursor, a local of the caller: @ref p_ moves once per
+         *          header, not once per word.
          * @return `true` when the metadata is complete and well-formed, with
          *         @ref fixLen_, @ref count_ and @ref fixType_ set. On `false`
          *         either @ref error_ or @ref incomplete_ is set.
          */
-        SOFAB_ALWAYS_INLINE inline bool parseFieldMeta() noexcept
+        SOFAB_ALWAYS_INLINE inline bool parseFieldMeta(const uint8_t *&p) noexcept
         {
             fixLen_ = 0; count_ = 0;
-            bool ovf = false;
+            if (type_ < Wire::Fixlen) return true; /* a varint carries no metadata */
+            if (type_ == Wire::Fixlen)
+            {
+                uint64_t sub;
+                if (!readHeaderWord(p, sub)) return false;
+                if (!fixlenWordValid(sub)) /* §4.6/§7 */
+                {
+                    error_ = true;
+                    return false;
+                }
+                fixLen_ = static_cast<size_t>(sub >> 3);
+                fixType_ = static_cast<Fix>(sub & 0x7);
+                return true;
+            }
             switch (type_)
             {
-                case Wire::Fixlen:
-                {
-                    uint64_t sub;
-                    if (!getVarint(p_, end_, sub, &ovf))
-                    {
-                        (ovf ? error_ : incomplete_) = true;
-                        return false;
-                    }
-                    if (!fixlenWordValid(sub)) /* §4.6/§7 */
-                    {
-                        error_ = true;
-                        return false;
-                    }
-                    fixLen_ = static_cast<size_t>(sub >> 3);
-                    fixType_ = static_cast<Fix>(sub & 0x7);
-                    return true;
-                }
                 case Wire::ArrayUnsigned:
                 case Wire::ArraySigned:
                 {
                     uint64_t n;
-                    if (!getVarint(p_, end_, n, &ovf))
-                    {
-                        (ovf ? error_ : incomplete_) = true;
-                        return false;
-                    }
+                    if (!readHeaderWord(p, n)) return false;
                     if (n > ARRAY_MAX) /* §6.2/§7 */
                     {
                         error_ = true;
@@ -5136,11 +5439,7 @@ namespace sofab
                 case Wire::ArrayFixlen:
                 {
                     uint64_t n;
-                    if (!getVarint(p_, end_, n, &ovf))
-                    {
-                        (ovf ? error_ : incomplete_) = true;
-                        return false;
-                    }
+                    if (!readHeaderWord(p, n)) return false;
                     /* §4.8 step 1: the FORMAT ceiling fires on the count word
                      * whatever the subtype turns out to be, so an absurd count is
                      * rejected before anything is sized from it. Without it the
@@ -5156,11 +5455,7 @@ namespace sofab
                     count_ = static_cast<size_t>(n);
                     /* §4.8: the fixlen_word is present even for an empty array. */
                     uint64_t sub;
-                    if (!getVarint(p_, end_, sub, &ovf))
-                    {
-                        (ovf ? error_ : incomplete_) = true;
-                        return false;
-                    }
+                    if (!readHeaderWord(p, sub)) return false;
                     if (!arrayFixlenWordValid(sub)) /* §4.8/§7 */
                     {
                         error_ = true;
@@ -5171,7 +5466,7 @@ namespace sofab
                     return true;
                 }
                 default:
-                    return true; /* varint and sequence headers carry no metadata */
+                    return true; /* nor does a sequence header */
             }
         }
 
@@ -5187,17 +5482,20 @@ namespace sofab
          *
          * @return `true` when the header is complete and well-formed. On `false`
          *         either @ref error_ (malformed) or @ref incomplete_ (more bytes
-         *         needed) is set.
+         *         needed) is set, and @ref p_ is still at the header.
          */
-        bool parseFieldHeader() noexcept
+        SOFAB_ALWAYS_INLINE inline bool parseFieldHeader() noexcept
         {
-            if (!parseFieldTag()) return false;
+            const uint8_t *p = p_;
+            if (!parseFieldTag(p)) return false;
             if (type_ == Wire::SequenceEnd) /* §7: dangling end at the root */
             {
                 error_ = true;
                 return false;
             }
-            return parseFieldMeta();
+            if (!parseFieldMeta(p)) return false;
+            p_ = p;
+            return true;
         }
 
         /**
@@ -5397,6 +5695,41 @@ namespace sofab
             }
             consumed_ = true;
             pendDone_ = 0;
+            return true;
+        }
+
+        /**
+         * @brief Decode the current `fp32`/`fp64` array payload into @p sp, or as
+         *        much of it as this chunk holds.
+         *
+         * The caller has already matched the tag (§7.3). The elements here are
+         * copied in one piece, which is what the fixlen array's wire form exists
+         * for, behind the ones an earlier chunk delivered (§6.6.2). Elements past
+         * the end of @p sp are stepped over. A part-arrived element is left where
+         * it is — at most seven bytes, which the carry holds.
+         *
+         * @param sp Destination, at most @ref count_ elements.
+         * @return `true` when the array is complete, `false` when it goes on in the
+         *         next chunk (@ref incomplete_ is set).
+         */
+        template <std::floating_point Elem>
+        SOFAB_ALWAYS_INLINE inline bool readFloatElements(std::span<Elem> sp) noexcept
+        {
+            const size_t done = pendDone_;
+            const size_t here = std::min(count_ - done, static_cast<size_t>(end_ - p_) / sizeof(Elem));
+            if (done < sp.size() && here > 0)
+            {
+                detail::copyLittle(sp.data() + done, p_, std::min(here, sp.size() - done));
+            }
+            p_ += here * sizeof(Elem);
+            if (done + here < count_) [[unlikely]]
+            {
+                pendDone_ = done + here;
+                incomplete_ = true;
+                return false;
+            }
+            pendDone_ = 0;
+            consumed_ = true;
             return true;
         }
 
@@ -5656,45 +5989,7 @@ namespace sofab
                 {
                     constexpr Fix want = std::is_same_v<Elem, float> ? Fix::Fp32 : Fix::Fp64;
                     if (!tagMatches(Wire::ArrayFixlen, want)) return false; /* §7.3 */
-                    const size_t bytes = count_ * sizeof(Elem);
-                    if (pendDone_ == 0 &&
-                        static_cast<size_t>(end_ - p_) >= bytes) [[likely]]
-                    {
-                        /* The whole payload in one piece: one bulk move, which is
-                         * what the fixlen array's wire form exists for. */
-                        if constexpr (std::endian::native == std::endian::little)
-                        {
-                            /* An empty destination span has a null data(), which
-                             * memcpy forbids even for a zero length. */
-                            if (n) std::memcpy(sp.data(), p_, n * sizeof(Elem)); /* wire == native */
-                        }
-                        else
-                            for (size_t i = 0; i < n; ++i)
-                                sp[i] = loadFloat<Elem>(p_ + i * sizeof(Elem));
-                        p_ += bytes;
-                    }
-                    else
-                    {
-                        /* Split across feeds: element by element into the caller's
-                         * destination as each one lands (§6.6.2). A part-arrived
-                         * element is left where it is — at most seven bytes, which
-                         * the carry holds. */
-                        size_t i = pendDone_;
-                        while (i < count_)
-                        {
-                            if (static_cast<size_t>(end_ - p_) < sizeof(Elem))
-                            {
-                                pendDone_ = i;
-                                incomplete_ = true;
-                                return false;
-                            }
-                            if (i < n) sp[i] = loadFloat<Elem>(p_);
-                            p_ += sizeof(Elem);
-                            ++i;
-                        }
-                        pendDone_ = 0;
-                    }
-                    consumed_ = true;
+                    if (!readFloatElements(sp.first(n))) return false;
                 }
                 else
                 {
@@ -5994,6 +6289,36 @@ namespace sofab
         }
 
     protected:
+        /**
+         * @brief The end of @ref readArrayGated for a float array whose whole payload
+         *        is in this chunk; the tag and both count bounds are settled.
+         *
+         * The copy comes last, so that nothing has to be kept over the call.
+         *
+         * @return `false` with the destination refused (§6.6.3) when it is too short.
+         */
+        template <typename T, typename Sizer>
+        SOFAB_ALWAYS_INLINE inline bool readWholeFloats(T &dst, Sizer sizer) noexcept
+        {
+            using Elem = typename T::value_type;
+            const size_t n = count_;
+            const uint8_t *const from = p_;
+            if constexpr (detail::destCapacity<T>() >= 0)
+            {
+                if (n > static_cast<size_t>(detail::destCapacity<T>())) { rejectDestination(); return false; }
+            }
+            else
+            {
+                sizer(dst, n); /* the caller's fitDest */
+                if (n > dst.size()) { rejectDestination(); return false; }
+            }
+            detail::destSetLen(dst, n);
+            p_ = from + n * sizeof(Elem);
+            consumed_ = true;
+            detail::copyLittle(std::span<Elem>{dst}.data(), from, n);
+            return true;
+        }
+
         /** @brief The body both array reads share. @copydetails readStringGated */
         template <typename T, typename Sizer>
         bool readArrayGated(T &dst, long schemaCount, long dynCap, ElemBound elem, Sizer sizer) noexcept
@@ -6023,6 +6348,34 @@ namespace sofab
                 exceedLimit();
                 return false;
             }
+            if constexpr (std::is_floating_point_v<Elem> &&
+                          (detail::destCapacity<T>() >= 0 || requires { dst.resize(size_t{}); }))
+            {
+                if (pendDone_ == 0 && count_ <= static_cast<size_t>(end_ - p_) / sizeof(Elem)) [[likely]]
+                    return readWholeFloats(dst, sizer);
+                return readCutFloats(dst, sizer);
+            }
+            else return readArrayElements(dst, elem, sizer);
+        }
+
+        /**
+         * @brief @ref readArrayElements for a float array that this chunk does not hold
+         *        as a whole. Out of line: it would only slow down the usual case.
+         */
+        template <typename T, typename Sizer>
+        SOFAB_NOINLINE bool readCutFloats(T &dst, Sizer sizer) noexcept
+        {
+            return readArrayElements(dst, {}, sizer);
+        }
+
+        /**
+         * @brief The second half of @ref readArrayGated: the destination, then the
+         *        elements. The tag and both count bounds are settled.
+         */
+        template <typename T, typename Sizer>
+        bool readArrayElements(T &dst, ElemBound elem, Sizer sizer) noexcept
+        {
+            using Elem = typename T::value_type;
             /* Step 3's second ceiling: the destination's own capacity. MESSAGE_SPEC
              * §3 has a decoder materialize exactly the M elements the wire carries,
              * "the same value on a pre-sized target and on a growable one", so a
@@ -6062,8 +6415,8 @@ namespace sofab
                  * this is the destination the codec used to grow. It is compared
                  * against what this delivery can actually **reach**: the announced
                  * count, clamped to the elements the bytes in hand could carry (a
-                 * varint element is at least one byte, a fixlen one exactly
-                 * @ref fixLen_).
+                 * varint element is at least one byte, a fixlen one exactly its own
+                 * size).
                  *
                  * Clamping is what keeps a hostile count from deciding anything: a
                  * declared 2^31 elements whose payload is absent or withheld reaches
@@ -6075,9 +6428,8 @@ namespace sofab
                  * refused rather than silently truncated into (MESSAGE_SPEC §3,
                  * issue #81). */
                 const uint64_t readable = static_cast<uint64_t>(end_ - p_);
-                const uint64_t fillable = type_ == Wire::ArrayFixlen
-                                              ? (fixLen_ ? readable / fixLen_ : uint64_t{0})
-                                              : readable;
+                uint64_t fillable = readable;
+                if constexpr (std::is_floating_point_v<Elem>) fillable /= sizeof(Elem);
                 const size_t reach = static_cast<size_t>(
                     std::min<uint64_t>(static_cast<uint64_t>(count_),
                                        static_cast<uint64_t>(pendDone_) + fillable));
@@ -6125,6 +6477,11 @@ namespace sofab
                         std::span<Elem> sp{dst};
                         return readIntElements<true>(sp.first(std::min(sp.size(), count_)), elem);
                     }
+                }
+                else if constexpr (std::is_floating_point_v<Elem>)
+                {
+                    std::span<Elem> sp{dst};
+                    return readFloatElements(sp.first(std::min(sp.size(), count_)));
                 }
                 return read(dst);
             }();
@@ -6477,11 +6834,22 @@ namespace sofab
          *        **Required**: §6.2.1 gives this library no number to default to.
          */
         explicit IStreamObject(Limits limits) noexcept
-            : IStreamImpl(limits)
+            : IStreamImpl(limits, [](IStreamImpl &is, sofab::id id, size_t size, size_t count) {
+                  static_cast<IStreamObject &>(is).data_.deserialize(is, id, size, count);
+              })
+        {}
+
+        /**
+         * @copydoc IStreamImpl::feed
+         *
+         * The same decode as @ref IStreamImpl::feed, with the message's
+         * `deserialize` called directly.
+         */
+        Result feed(const uint8_t *buffer, size_t buflen) noexcept
         {
-            topCallback_ = [this](sofab::id id, size_t size, size_t count) {
+            return this->feedWith([this](sofab::id id, size_t size, size_t count) {
                 data_.deserialize(*this, id, size, count);
-            };
+            }, buffer, buflen);
         }
 
         /**
@@ -6561,11 +6929,23 @@ namespace sofab
          *        **Required**: §6.2.1 gives this library no number to default to.
          */
         explicit IStreamInto(MessageType &message, Limits limits) noexcept
-            : IStreamImpl(limits), data_{&message}
+            : IStreamImpl(limits, [](IStreamImpl &is, sofab::id id, size_t size, size_t count) {
+                  static_cast<IStreamInto &>(is).data_->deserialize(is, id, size, count);
+              }),
+              data_{&message}
+        {}
+
+        /**
+         * @copydoc IStreamImpl::feed
+         *
+         * The same decode as @ref IStreamImpl::feed, with the message's
+         * `deserialize` called directly.
+         */
+        Result feed(const uint8_t *buffer, size_t buflen) noexcept
         {
-            topCallback_ = [this](sofab::id id, size_t size, size_t count) {
-                data_->deserialize(*this, id, size, count);
-            };
+            return this->feedWith([this, data = data_](sofab::id id, size_t size, size_t count) {
+                data->deserialize(*this, id, size, count);
+            }, buffer, buflen);
         }
     };
 
@@ -6621,10 +7001,57 @@ namespace sofab
         template <typename D>
         concept sizable = requires(D &d) { d.resize(size_t{}); } && !requires { D::capacity(); };
 
+        /**
+         * @brief Sets the size of a `std::vector` of floats without writing the new
+         *        elements.
+         *
+         * `resize` fills them with zeros, and the read that follows overwrites every
+         * one, which makes a long array cost twice. The standard has no way around
+         * the fill. libstdc++ keeps its three pointers in a protected member whose
+         * layout is part of its fixed ABI, and a derived class may name that member.
+         * @ref available is `false` for every other library, and also where libstdc++
+         * checks its containers (`_GLIBCXX_DEBUG`, `_GLIBCXX_SANITIZE_VECTOR`): there
+         * @ref fitDest uses `resize`.
+         */
+        template <typename V>
+        struct VectorSize
+        {
+            static constexpr bool available = false;
+        };
+#if defined(__GLIBCXX__) && !defined(_GLIBCXX_DEBUG) && !defined(_GLIBCXX_SANITIZE_VECTOR)
+        template <std::floating_point F>
+        struct VectorSize<std::vector<F>> : std::vector<F>
+        {
+            static constexpr bool available = requires(std::vector<F> &v) {
+                { (v.*(&VectorSize::_M_impl))._M_start } -> std::same_as<F *&>;
+                { (v.*(&VectorSize::_M_impl))._M_finish } -> std::same_as<F *&>;
+            };
+            /** @pre `n <= v.capacity()`; the caller writes the new elements. */
+            static void set(std::vector<F> &v, size_t n) noexcept
+            {
+                auto &impl = v.*(&VectorSize::_M_impl);
+                impl._M_finish = impl._M_start + n;
+            }
+        };
+#endif
+
+        /** @brief Make room for @p want elements, in steps that at least double it. */
+        template <typename V>
+        SOFAB_COLD_NOINLINE void growRoom(V &dst, size_t want) noexcept
+        {
+            dst.reserve(std::max(want, 2 * dst.size()));
+        }
+
         template <typename D>
-        void fitDest(D &dst, size_t want) noexcept
+        SOFAB_ALWAYS_INLINE inline void fitDest(D &dst, size_t want) noexcept
         {
             if constexpr (requires { D::capacity(); }) { (void)dst; (void)want; }
+            else if constexpr (VectorSize<D>::available)
+            {
+                if (dst.size() >= want) return;
+                if (dst.capacity() < want) [[unlikely]] growRoom(dst, want);
+                VectorSize<D>::set(dst, want);
+            }
             else if constexpr (requires { dst.resize(size_t{}); })
             {
                 if (dst.size() < want) dst.resize(want);
@@ -6650,15 +7077,14 @@ namespace sofab
          * The same clamp @ref IStreamImpl::readArray applies to its own refusal, so
          * the helper never sizes a destination the codec would then refuse, and an
          * announced 2^31 whose payload is absent or withheld sizes nothing.
+         *
+         * @tparam Elem Element type of the destination; the tag already matches it.
          */
+        template <typename Elem>
         [[nodiscard]] inline size_t arrayReach(const IStreamImpl &is) noexcept
         {
-            const uint64_t readable = static_cast<uint64_t>(is.available());
-            const uint64_t fillable = is.wire() == Wire::ArrayFixlen
-                                          ? (is.announcedSize()
-                                                 ? readable / is.announcedSize()
-                                                 : uint64_t{0})
-                                          : readable;
+            uint64_t fillable = static_cast<uint64_t>(is.available());
+            if constexpr (std::is_floating_point_v<Elem>) fillable /= sizeof(Elem);
             return static_cast<size_t>(
                 std::min<uint64_t>(static_cast<uint64_t>(is.announcedCount()),
                                    static_cast<uint64_t>(is.progress()) + fillable));
@@ -6829,7 +7255,7 @@ namespace sofab
         {
             if constexpr (detail::sizable<T>)
                 if (detail::arrayTagMatches<typename T::value_type>(is))
-                    detail::fitDest(dst, detail::arrayReach(is));
+                    detail::fitDest(dst, detail::arrayReach<typename T::value_type>(is));
         }
         return is.read(dst);
     }

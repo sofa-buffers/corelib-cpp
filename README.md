@@ -101,7 +101,7 @@ target_link_libraries(my_app PRIVATE sofa-buffers::corelib)
 
 | Goal | How |
 |------|-----|
-| Fast encode | Payloads written with a single `memcpy`; a field's header + value varints emitted as one write; a whole float array without a NaN copied in one shot on little-endian. |
+| Fast encode | Payloads written with a single `memcpy`; a field's header + value varints emitted as one write; a float array copied in blocks on little-endian, where only a block with a NaN is written again (with AVX2 when an x86-64 CPU has it; the CPU is asked at run time). |
 | Fast decode | The parse allocates nothing, at any chunk size — the cursor walks the caller's buffer in place; float arrays are bulk-`memcpy`'d; a `string`/`blob` payload is copied straight into the destination, once. |
 | Still streamable | `OStream`/`OStreamInline` flush a small buffer via callback; `feed()` dispatches each complete top-level field and resumes a field a chunk boundary cut, carrying at most 30 bytes of it. |
 | Modern C++ | `std::span`, `std::bit_cast`, concepts, `if constexpr` `write()`/`read()` deduction, `[[nodiscard]]`. Little-endian handled explicitly. |
@@ -789,7 +789,7 @@ is unchanged and every other build option (`SOFAB_ENABLE_COVERAGE`,
 peer. CI builds and conformance-tests the default, strict configuration as well
 as the non-strict one.
 
-Eight suites run under CTest:
+Nine suites run under CTest:
 
 - **`test_roundtrip`** — encode/decode/nested/chunked/skip, the three-valued
   outcome, malformed input, the terminal latch, and §2 sequence framing.
@@ -800,6 +800,10 @@ Eight suites run under CTest:
   widths, scalars and array elements at every position, all stream types and the
   smallest buffer; every other value keeps its bits; decoding takes every pattern.
   Built and run a second time with `-ffast-math`.
+- **`test_float_arrays`** — the bulk copies of `fp32` / `fp64` arrays: NaNs at every
+  position and block border, all lengths and alignments around each path's
+  limits, each path called directly; decoding in chunks, into every kind of
+  destination, over old content, cut short, and too long.
 - **`test_vectors`** — replays the shared `assets/test_vectors.json` for encode,
   decode, byte-at-a-time streaming and field skipping (every vector carrying
   `skip_ids`, whole and one byte at a time): the `vectors`, `invalid_utf8`,

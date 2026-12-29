@@ -48,6 +48,12 @@ if(NOT MSVC)
     add_test(NAME test_canonical_nan_fast_math COMMAND test_canonical_nan_fast_math)
 endif()
 
+# The bulk copies of float arrays, encode and decode.
+add_executable(test_float_arrays test_float_arrays.cpp)
+target_compile_options(test_float_arrays PRIVATE ${SOFAB_TEST_WARNINGS})
+target_link_libraries(test_float_arrays PRIVATE sofab_cpp)
+add_test(NAME test_float_arrays COMMAND test_float_arrays)
+
 # The README's generator example, compiled and run. The example lives here as a
 # real translation unit; the test also checks that README.md still shows exactly
 # these lines, so a documented example cannot drift from one that compiles.
@@ -103,5 +109,6 @@ if(SOFAB_ENABLE_COVERAGE)
     target_link_libraries(test_roundtrip PRIVATE sofab_coverage)
     target_link_libraries(test_bits_equal PRIVATE sofab_coverage)
     target_link_libraries(test_canonical_nan PRIVATE sofab_coverage)
+    target_link_libraries(test_float_arrays PRIVATE sofab_coverage)
     target_link_libraries(test_vectors PRIVATE sofab_coverage)
 endif()
