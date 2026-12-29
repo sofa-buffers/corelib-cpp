@@ -101,7 +101,7 @@ target_link_libraries(my_app PRIVATE sofa-buffers::corelib)
 
 | Goal | How |
 |------|-----|
-| Fast encode | Payloads written with a single `memcpy`; a field's header + value varints emitted as one write; whole float arrays copied in one shot on little-endian. |
+| Fast encode | Payloads written with a single `memcpy`; a field's header + value varints emitted as one write; a whole float array without a NaN copied in one shot on little-endian. |
 | Fast decode | The parse allocates nothing, at any chunk size — the cursor walks the caller's buffer in place; float arrays are bulk-`memcpy`'d; a `string`/`blob` payload is copied straight into the destination, once. |
 | Still streamable | `OStream`/`OStreamInline` flush a small buffer via callback; `feed()` dispatches each complete top-level field and resumes a field a chunk boundary cut, carrying at most 30 bytes of it. |
 | Modern C++ | `std::span`, `std::bit_cast`, concepts, `if constexpr` `write()`/`read()` deduction, `[[nodiscard]]`. Little-endian handled explicitly. |
@@ -431,12 +431,25 @@ sofab::read(is, c);
 Like `StringSeq`, `RowSeq` takes the schema `count` and the receiver cap as
 constructor arguments, so neither can be left out.
 
+#### NaN has one encoding
+
+Every NaN is written as the same bytes, whatever its sign, kind (quiet or
+signaling) or payload: `0x7FC00000` for `float` and `0x7FF8000000000000` for
+`double`, as a single value and as an array element. So equal messages give equal
+bytes, on every platform and in every language. Information stored in a NaN's
+payload is not transferred; use an integer field for that. Every other value keeps
+its exact bits, `-0.0`, the infinities and subnormals included.
+
+A reader accepts every NaN and stores it as it arrived, so a non-canonical one
+from another source becomes canonical when the message is written again. The check
+also works in a build with `-ffast-math`.
+
 #### Float arrays: `sofab::bitsEqual`
 
 An array field is omitted from the encoding when it equals its declared default
-(MESSAGE_SPEC §2), and floats round-trip bit for bit (CORELIB_PLAN §4.6), so the
-comparison must be on bit patterns, not IEEE `==`: `[-0.0, 1.5]` is not
-`[0.0, 1.5]`, and a NaN equals another NaN only when every bit is the same.
+(MESSAGE_SPEC §2). Floats other than NaN round-trip bit for bit (CORELIB_PLAN
+§4.6), so the comparison must be on bit patterns, not IEEE `==`: `[-0.0, 1.5]` is
+not `[0.0, 1.5]`, and a NaN equals another NaN only when every bit is the same.
 `sofab::bitsEqual(a, b)` (in `sofab/bits_equal.hpp`, included by `sofab.hpp`) is
 true iff both sequences have the same length and the same 32-bit (`float`) or
 64-bit (`double`) pattern at every index. It takes any contiguous sized range of
@@ -776,13 +789,17 @@ is unchanged and every other build option (`SOFAB_ENABLE_COVERAGE`,
 peer. CI builds and conformance-tests the default, strict configuration as well
 as the non-strict one.
 
-Seven suites run under CTest:
+Eight suites run under CTest:
 
 - **`test_roundtrip`** — encode/decode/nested/chunked/skip, the three-valued
   outcome, malformed input, the terminal latch, and §2 sequence framing.
 - **`test_bits_equal`** — `sofab::bitsEqual`: signed zero, NaN payloads,
   infinities, subnormals, length mismatch, long arrays, both widths, and a
   cross-check against a plain bit loop.
+- **`test_canonical_nan`** — every NaN is written as the canonical one: both
+  widths, scalars and array elements at every position, all stream types and the
+  smallest buffer; every other value keeps its bits; decoding takes every pattern.
+  Built and run a second time with `-ffast-math`.
 - **`test_vectors`** — replays the shared `assets/test_vectors.json` for encode,
   decode, byte-at-a-time streaming and field skipping (every vector carrying
   `skip_ids`, whole and one byte at a time): the `vectors`, `invalid_utf8`,
