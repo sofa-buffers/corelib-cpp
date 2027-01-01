@@ -2011,8 +2011,8 @@ namespace sofab
          * @brief Append a run of bytes.
          *
          * Uses a single `memcpy` when the payload fits the remaining buffer (the
-         * common case); otherwise falls back to a byte-by-byte copy that flushes
-         * across buffer boundaries.
+         * common case); otherwise @ref pushBytesSplit copies it in blocks and
+         * flushes in between.
          *
          * @param data Source bytes.
          * @param len Number of bytes to append.
@@ -2030,9 +2030,39 @@ namespace sofab
                 cursor_ += len;
                 return Error::None;
             }
-            for (size_t i = 0; i < len; ++i)
-                if (Error e = pushByte(data[i]); e != Error::None) return e;
-            return Error::None;
+            return pushBytesSplit(data, len);
+        }
+
+        /**
+         * @brief Append a run of bytes of any length, flushing where the buffer ends.
+         *
+         * Fills the buffer with one `memcpy` per window. The flush happens in
+         * @ref pushByte when the next byte finds the buffer full, so the sink sees
+         * the same handovers as with single bytes.
+         *
+         * Kept out of line: inlined, it makes every small field more expensive.
+         *
+         * @param data Source bytes.
+         * @param len Number of bytes to append.
+         * @return As @ref pushBytes.
+         */
+        [[nodiscard]] SOFAB_NOINLINE Error pushBytesSplit(const uint8_t *data, size_t len) noexcept
+        {
+            if (len > static_cast<size_t>(end_ - cursor_) && failure_ != Error::None) [[unlikely]]
+                return failure_;
+            for (;;)
+            {
+                const size_t room = static_cast<size_t>(end_ - cursor_);
+                const size_t n = len < room ? len : room;
+                if (n) std::memcpy(cursor_, data, n);
+                cursor_ += n;
+                data += n;
+                len -= n;
+                if (len == 0) return Error::None;
+                if (Error e = pushByte(*data); e != Error::None) return e;
+                ++data;
+                --len;
+            }
         }
 
         /**
@@ -2206,7 +2236,7 @@ namespace sofab
             size_t n = encodeVarint(tmp, headerWord(fieldId, Wire::Fixlen));
             n += encodeVarint(tmp + n, fixlenWord(len, ft));
             if (Error e = pushBytes(tmp, n); e != Error::None) return e;
-            return pushBytes(data, len);
+            return pushBytesSplit(data, len); /* rarely taken: the field did not fit in one piece */
         }
 
         /**

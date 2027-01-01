@@ -417,16 +417,13 @@ Instructions per operation, compiled with `-O3`; lower is better:
 
 | Workload | C | C++ wrapper | corelib-cpp |
 |---|--:|--:|--:|
-| encode: u64 array (1000) | 126,001 | 126,030 | **35,033** |
-| encode: typical message | 1,045 | 1,141 | **204** |
-| encode: blob 1MB one-shot | 10,000,184 | 10,000,213 | **999,994** |
-| encode: blob 1MB streaming | **10,004,841** | 10,009,812 | 13,009,117 |
-| encode: composite | 17,464 | 17,801 | **11,494** |
-| decode: u64 array (1000) | 303,434 | 303,438 | **41,863** |
-| decode: typical message | 2,165 | 2,167 | **1,409** |
-| decode: blob 1MB | 25,011,325 | 25,011,332 | **313,682** |
-| decode: composite | 32,340 | 36,708 | **25,391** |
-| decode: composite skip-all | 25,570 | 25,573 | **13,251** |
-
-A `blob` or `string` that does not fit the output buffer is copied byte by byte here, which is
-why the streaming row is the slower one.
+| encode: u64 array (1000) | 126,002 | 126,031 | **35,033** |
+| encode: typical message | 1,053 | 1,131 | **203** |
+| encode: blob 1MB one-shot | 10,000,185 | 10,000,214 | **1,000,065** |
+| encode: blob 1MB streaming | 10,004,842 | 10,009,813 | **115,646** |
+| encode: composite | 17,546 | 17,883 | **11,361** |
+| decode: u64 array (1000) | 253,506 | 253,510 | **41,863** |
+| decode: typical message | 2,167 | 2,169 | **1,409** |
+| decode: blob 1MB | 17,011,315 | 17,011,322 | **313,682** |
+| decode: composite | 26,532 | 30,900 | **25,391** |
+| decode: composite skip-all | 20,763 | 20,766 | **13,251** |
