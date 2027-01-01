@@ -9028,8 +9028,54 @@ static void encodeBoundRefusalAndAssignmentClamp()
     }
 }
 
+/* A payload that does not fit the buffer is copied in blocks. For every buffer
+ * size and for payload lengths around it: the bytes of the one-shot encode, every
+ * handover but the last a full buffer, and without a sink a prefix of the message. */
+static void splitPayloads()
+{
+    bool same = true, full = true, prefix = true;
+    for (size_t cap = 1; cap <= 40; ++cap)
+        for (size_t len = 0; len <= 3 * cap + 2; ++len)
+        {
+            std::vector<uint8_t> payload(len);
+            for (size_t i = 0; i < len; ++i) payload[i] = static_cast<uint8_t>(i * 7 + 1);
+            const auto encode = [&](auto &os) {
+                os.write(1, 5u);
+                os.write(2, payload.data(), static_cast<int32_t>(len)); /* blob */
+                os.write(3, payload);                                   /* array */
+                os.write(4, "end");
+            };
+            std::vector<uint8_t> want(3 * len + 64);
+            sofab::OStreamView whole(want.data(), want.size());
+            encode(whole);
+            want.resize(whole.bytesUsed());
+
+            std::vector<uint8_t> got, buf(cap);
+            std::vector<size_t> sizes;
+            sofab::OStreamView os([&](std::span<const uint8_t> d) {
+                got.insert(got.end(), d.begin(), d.end());
+                sizes.push_back(d.size());
+            }, buf.data(), cap);
+            encode(os);
+            os.flush();
+            same = same && os.ok() && got == want;
+            for (size_t i = 0; i + 1 < sizes.size(); ++i) full = full && sizes[i] == cap;
+
+            if (cap >= want.size()) continue;
+            std::vector<uint8_t> small(cap + 1, 0xEE);
+            sofab::OStreamView cut(small.data(), cap);
+            encode(cut);
+            prefix = prefix && cut.error() == sofab::Error::BufferFull && small[cap] == 0xEE &&
+                     std::equal(small.begin(), small.begin() + static_cast<std::ptrdiff_t>(cap), want.begin());
+        }
+    CHECK(same, "split payloads: every buffer size gives the one-shot bytes");
+    CHECK(full, "split payloads: the sink only gets full buffers before the last one");
+    CHECK(prefix, "split payloads: without a sink the output is a prefix of the message");
+}
+
 int main()
 {
+    splitPayloads();
     encodeVectors();
     enumArrayElements();
     booleanArrays();
