@@ -5053,6 +5053,98 @@ static void nestedNativeRowBounds()
 }
 
 
+/* §7.1 binds the element of a matrix like the element of a plain array: a value outside the
+ * declared width is INVALID, never masked. The collector reads the row itself, so nobody else
+ * can hand the row's range to @ref sofab::readArray. */
+template <typename Rows, bool Capped = false>
+struct NarrowMatrix : sofab::IStreamMessage
+{
+    Rows rows;
+    void deserialize(sofab::IStreamImpl &is, sofab::id id, size_t, size_t) noexcept override
+    {
+        if (id != 0) return;
+        sofab::MessageSeq<Rows> c;
+        c.out = &rows; c.cap = 3;
+        if constexpr (Capped) c.rowDynCap = 4; else c.rowCap = 4;
+        sofab::read(is, c);
+    }
+};
+
+template <typename Msg>
+static void rowWidth(const char *what, const char *fits, const char *over)
+{
+    auto feed = [](const char *hex) {
+        sofab::IStreamObject<Msg> in{kMaxSpan};
+        auto w = fromHex(hex);
+        auto r = in.feed(w.data(), w.size());
+        return std::pair<sofab::IStreamImpl::Result, Msg>{r, *in};
+    };
+    auto say = [what](const char *claim) { return std::string("matrix row width, ") + what + ": " + claim; };
+    {
+        auto [r, m] = feed(fits);
+        CHECK(r.complete() && m.rows.size() == 1 && m.rows[0].size() == 2, say("the limit itself decodes").c_str());
+        if (m.rows.size() == 1 && m.rows[0].size() == 2)
+        {
+            using E = typename Msg::RowElem;
+            CHECK(m.rows[0][1] == std::numeric_limits<E>::max(), say("and keeps its value").c_str());
+        }
+    }
+    {
+        auto [r, m] = feed(over);
+        CHECK(r.invalid() && !r.complete(), say("one past it is INVALID").c_str());
+    }
+}
+
+template <typename E, bool Capped = false>
+struct HeapMatrix : NarrowMatrix<std::vector<std::vector<E>>, Capped> { using RowElem = E; };
+template <typename E>
+struct InlineMatrix : NarrowMatrix<sofab::InlineVector<sofab::InlineVector<E, 4>, 3>> { using RowElem = E; };
+
+static void matrixElementWidth()
+{
+    /* { 0: [[1, max]] } and { 0: [[1, max + 1]] } */
+    const char *u8 = "06" "03 02 01 ff01" "07", *u8over = "06" "03 02 01 8002" "07";
+    const char *i16 = "06" "04 02 02 feff03" "07", *i16over = "06" "04 02 02 808004" "07";
+    const char *u32 = "06" "03 02 01 ffffffff0f" "07", *u32over = "06" "03 02 01 8080808010" "07";
+    rowWidth<HeapMatrix<uint8_t>>("heap u8", u8, u8over);
+    rowWidth<HeapMatrix<int16_t>>("heap i16", i16, i16over);
+    rowWidth<HeapMatrix<uint32_t>>("heap u32", u32, u32over);
+    rowWidth<HeapMatrix<uint8_t, true>>("heap u8 under a receiver cap", u8, u8over);
+    rowWidth<InlineMatrix<uint8_t>>("inline u8", u8, u8over);
+    rowWidth<InlineMatrix<int16_t>>("inline i16", i16, i16over);
+    rowWidth<InlineMatrix<uint32_t>>("inline u32", u32, u32over);
+
+    /* Below the range of a signed type. */
+    {
+        sofab::IStreamObject<HeapMatrix<int16_t>> in{kMaxSpan};
+        auto w = fromHex("06" "04 01 818004" "07");   /* -32769 */
+        CHECK(in.feed(w.data(), w.size()).invalid(), "matrix row width, heap i16: one below the range is INVALID");
+    }
+    /* INVALID wins over INCOMPLETE (CORELIB_PLAN §5.2.3): the message ends after the value. */
+    {
+        sofab::IStreamObject<HeapMatrix<uint8_t>> in{kMaxSpan};
+        auto w = fromHex("06" "03 02 8002");
+        CHECK(in.feed(w.data(), w.size()).invalid(), "matrix row width, heap u8: INVALID although the row is cut");
+    }
+    /* Rows without a width bound still compile and decode: a 64-bit type, a float, a boolean
+     * (§4.4: every non-zero value is true). */
+    {
+        sofab::IStreamObject<HeapMatrix<uint64_t>> in{kMaxSpan};
+        auto w = fromHex("06" "03 01 ffffffffffffffffff01" "07");
+        CHECK(in.feed(w.data(), w.size()).complete() && (*in).rows[0][0] == UINT64_MAX, "matrix row width: u64 takes its whole range");
+    }
+    {
+        sofab::IStreamObject<HeapMatrix<float>> in{kMaxSpan};
+        auto w = fromHex("06" "05 01 20 0000c03f" "07");
+        CHECK(in.feed(w.data(), w.size()).complete() && (*in).rows[0][0] == 1.5f, "matrix row width: a float row has none");
+    }
+    {
+        sofab::IStreamObject<InlineMatrix<bool>> in{kMaxSpan};
+        auto w = fromHex("06" "03 02 ac02 00" "07");
+        CHECK(in.feed(w.data(), w.size()).complete() && (*in).rows[0][0] && !(*in).rows[0][1], "matrix row width: 300 in a boolean row is true");
+    }
+}
+
 static void overIndexSkipOrdering()
 {
     auto feed = [](const char *hex) {
@@ -9113,6 +9205,7 @@ int main()
     wrapperArrayIndexCaps();
     messageSeqStorageProfiles();
     nestedNativeRowBounds();
+    matrixElementWidth();
     overIndexSkipOrdering();
     rowSeqCollector();
     skippedSubtreeSuspendsBound();

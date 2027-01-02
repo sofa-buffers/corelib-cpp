@@ -7745,6 +7745,25 @@ namespace sofab
                 return -1;
         }.template operator()<Elem>();
 
+        /**
+         * @brief The value range of a native row's elements (§7.1), which is the
+         *        range of their type. Unarmed for a row that has no such bound: a
+         *        64-bit, boolean or floating-point one.
+         *
+         * A caller cannot state it: it names the container and never sees the row
+         * being read.
+         */
+        static constexpr ElemBound rowElemBound() noexcept
+        {
+            if constexpr (requires { typename Elem::value_type; })
+            {
+                using RowElem = typename Elem::value_type;
+                if constexpr (std::is_integral_v<RowElem> && !std::is_same_v<RowElem, bool>)
+                    return ElemBound::of<RowElem>();
+            }
+            return ElemBound{};
+        }
+
         /** §7.4 replace-whole, and absent ⇒ never called: @copydoc StringSeq::prepare */
         void prepare() noexcept { if (out) out->clear(); }
 
@@ -7797,7 +7816,7 @@ namespace sofab
                  * generated for, so it is passed as one and a row past it is the
                  * INVALID of §7.1 rather than a receiver-side LimitExceeded. */
                 if constexpr (detail::destCapacity<Elem>() >= 0)
-                    (void)sofab::readArray(is, row, detail::destCapacity<Elem>());
+                    (void)sofab::readArray(is, row, detail::destCapacity<Elem>(), rowElemBound());
                 else if (rowCap >= 0)
                     /* A GROWABLE row has no capacity of its own to be bounded by,
                      * so the row axis states its own bounds (@ref rowCap /
@@ -7806,7 +7825,7 @@ namespace sofab
                      * which is §7.1's `INVALID`, and §6.2.1 forbids a receiver cap
                      * on an axis the schema already bounds -- so @ref rowDynCap is
                      * not consulted here even when it is set. */
-                    (void)sofab::readArray(is, row, rowCap);
+                    (void)sofab::readArray(is, row, rowCap, rowElemBound());
                 else
                     /* Row unbounded by the schema: the receiver's own
                      * `max_dyn_array_count`, whose breach is the POLICY category.
@@ -7814,7 +7833,7 @@ namespace sofab
                      * none answers @ref Error::InvalidArgument rather than letting
                      * the wire count decide how long the row is (§6.2.1, "no unset
                      * state and no unlimited mode"). */
-                    (void)sofab::readArrayCapped(is, row, rowDynCap);
+                    (void)sofab::readArrayCapped(is, row, rowDynCap, rowElemBound());
             }
             else
             {
