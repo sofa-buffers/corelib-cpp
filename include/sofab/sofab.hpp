@@ -7751,7 +7751,8 @@ namespace sofab
          *        64-bit, boolean or floating-point one.
          *
          * A caller cannot state it: it names the container and never sees the row
-         * being read.
+         * being read. The row's element type therefore has to be the declared one:
+         * a `u8` matrix collected into `uint32_t` rows is bounded as `u32`.
          */
         static constexpr ElemBound rowElemBound() noexcept
         {
@@ -7767,7 +7768,7 @@ namespace sofab
         /** §7.4 replace-whole, and absent ⇒ never called: @copydoc StringSeq::prepare */
         void prepare() noexcept { if (out) out->clear(); }
 
-        void deserialize(IStreamImpl &is, sofab::id id, size_t, size_t) noexcept override
+        void deserialize(IStreamImpl &is, sofab::id id, size_t, size_t count) noexcept override
         {
             if (!out) return;
             /* §7.3 first, in the same order the stream uses, so the two entry points
@@ -7835,10 +7836,23 @@ namespace sofab
                      * state and no unlimited mode"). */
                     (void)sofab::readArrayCapped(is, row, rowDynCap, rowElemBound());
             }
+            else if constexpr (requires { requires std::is_arithmetic_v<typename Elem::value_type>; row.size(); })
+            {
+                /* A fixed-extent row (`std::array`). @ref IStreamImpl::read would
+                 * fill what it holds and drop the rest, and knows no element width,
+                 * so the row goes through the bounded reads like every other one.
+                 * With no bound stated its extent is the schema `count` it was
+                 * generated for, as the capacity of a heap-free row is. */
+                const long extent = static_cast<long>(row.size());
+                const bool ok = rowCap < 0 && rowDynCap >= 0
+                    ? sofab::readArrayCapped(is, row, rowDynCap, rowElemBound())
+                    : sofab::readArray(is, row, rowCap >= 0 ? rowCap : extent, rowElemBound());
+                /* Admitted by the stated bound, yet longer than the row: the
+                 * destination is too short (§6.3's third tier), never truncated into. */
+                if (ok && count > static_cast<size_t>(extent)) is.rejectDestination();
+            }
             else
             {
-                /* A fixed-extent row (`std::array`, a bound span) publishes no
-                 * resize: read()'s low-level contract fills what it holds. */
                 is.read(row);
             }
         }

@@ -5145,6 +5145,74 @@ static void matrixElementWidth()
     }
 }
 
+/* A row of fixed extent (`std::array`) answers to the same bounds: it was read with
+ * @ref sofab::IStreamImpl::read, which masks a wide value and drops the elements past
+ * the extent. */
+template <typename E, long RowCap = -1, long RowDynCap = -1>
+struct FixedRows : sofab::IStreamMessage
+{
+    using RowElem = E;
+    std::vector<std::array<E, 2>> rows;
+    void deserialize(sofab::IStreamImpl &is, sofab::id id, size_t, size_t) noexcept override
+    {
+        if (id != 0) return;
+        sofab::MessageSeq<std::vector<std::array<E, 2>>> c;
+        c.out = &rows; c.cap = 3; c.rowCap = RowCap; c.rowDynCap = RowDynCap;
+        sofab::read(is, c);
+    }
+};
+
+static void fixedExtentRows()
+{
+    rowWidth<FixedRows<uint8_t>>("std::array u8", "06" "03 02 01 ff01" "07", "06" "03 02 01 8002" "07");
+    rowWidth<FixedRows<int16_t>>("std::array i16", "06" "04 02 02 feff03" "07", "06" "04 02 02 808004" "07");
+    rowWidth<FixedRows<uint8_t, 2>>("std::array u8, rowCap", "06" "03 02 01 ff01" "07", "06" "03 02 01 8002" "07");
+    rowWidth<FixedRows<uint8_t, -1, 2>>("std::array u8, rowDynCap", "06" "03 02 01 ff01" "07", "06" "03 02 01 8002" "07");
+
+    using Code = sofab::Error;
+    /* Whole, then one byte at a time: the verdict must not depend on the chunks. */
+    auto code = []<typename Msg>(std::type_identity<Msg>, const char *hex, bool bytewise, Msg *got = nullptr) {
+        sofab::IStreamObject<Msg> in{kMaxSpan};
+        auto w = fromHex(hex);
+        const size_t step = bytewise ? 1 : w.size();
+        Code c = Code::None;
+        for (size_t i = 0; i < w.size(); i += step)
+        {
+            c = in.feed(w.data() + i, step).code();
+            if (c != Code::None && c != Code::Incomplete) break;
+        }
+        if (got) *got = *in;
+        return c;
+    };
+    const char *three = "06" "03 03 010203" "07";
+    const char *floats = "06" "05 03 20 0000803f 00000040 00004040" "07";
+    for (bool bytewise : {false, true})
+    {
+        CHECK(code(std::type_identity<FixedRows<uint8_t>>{}, three, bytewise) == Code::InvalidMessage,
+              "fixed rows: no bound stated, a row past the extent is INVALID");
+        CHECK(code(std::type_identity<FixedRows<uint8_t, 2>>{}, three, bytewise) == Code::InvalidMessage,
+              "fixed rows: a row past rowCap is INVALID");
+        CHECK(code(std::type_identity<FixedRows<uint8_t, -1, 2>>{}, three, bytewise) == Code::LimitExceeded,
+              "fixed rows: a row past rowDynCap is LimitExceeded");
+        CHECK(code(std::type_identity<FixedRows<uint8_t, 4>>{}, three, bytewise) == Code::InvalidArgument,
+              "fixed rows: a row within rowCap but past the extent is InvalidArgument");
+        CHECK(code(std::type_identity<FixedRows<uint8_t, -1, 4>>{}, three, bytewise) == Code::InvalidArgument,
+              "fixed rows: a row within rowDynCap but past the extent is InvalidArgument");
+        CHECK(code(std::type_identity<FixedRows<float>>{}, floats, bytewise) == Code::InvalidMessage,
+              "fixed rows: a float row past the extent is INVALID");
+
+        /* A shorter row leaves the rest at the default; a second one is placed at its id. */
+        FixedRows<uint8_t> m;
+        CHECK(code(std::type_identity<FixedRows<uint8_t>>{}, "06" "03 01 05" "13 02 0607" "07", bytewise, &m) == Code::None &&
+                  m.rows == (std::vector<std::array<uint8_t, 2>>{{5, 0}, {0, 0}, {6, 7}}),
+              "fixed rows: short, absent and full rows decode");
+        FixedRows<float> f;
+        CHECK(code(std::type_identity<FixedRows<float>>{}, "06" "05 02 20 0000803f 00000040" "07", bytewise, &f) == Code::None &&
+                  f.rows == (std::vector<std::array<float, 2>>{{1.f, 2.f}}),
+              "fixed rows: a float row decodes");
+    }
+}
+
 static void overIndexSkipOrdering()
 {
     auto feed = [](const char *hex) {
@@ -9206,6 +9274,7 @@ int main()
     messageSeqStorageProfiles();
     nestedNativeRowBounds();
     matrixElementWidth();
+    fixedExtentRows();
     overIndexSkipOrdering();
     rowSeqCollector();
     skippedSubtreeSuspendsBound();

@@ -230,6 +230,10 @@ c.out = &numrows; c.cap = 2; c.rowCap = 3;
 sofab::read(is, c);
 ```
 
+Give the rows the element type from the schema: an integer outside its range is
+`InvalidMessage`. Rows of a fixed size, such as `std::array<uint32_t, 3>`, need neither
+`rowCap` nor `rowDynCap`; a longer row is then `InvalidMessage` too.
+
 `RowSeq` is for an inner array that is not numeric. You pass the code that reads one row:
 
 ```cpp
